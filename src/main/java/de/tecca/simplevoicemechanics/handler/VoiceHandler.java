@@ -13,8 +13,6 @@ import org.bukkit.Bukkit;
 import org.bukkit.Location;
 import org.bukkit.entity.Player;
 
-import java.util.UUID;
-
 /**
  * Handles SimpleVoiceChat API integration and voice packet processing.
  *
@@ -67,7 +65,11 @@ public class VoiceHandler implements VoicechatPlugin {
      * @param event the microphone packet event
      */
     private void onMicrophonePacket(MicrophonePacketEvent event) {
-        UUID playerId = event.getSenderConnection().getPlayer().getUuid();
+        if (event.getSenderConnection() == null ||
+                !(event.getSenderConnection().getPlayer().getPlayer() instanceof Player player) ||
+                !plugin.isEnabled()) {
+            return;
+        }
 
         // Get audio data
         byte[] opusData = event.getPacket().getOpusEncodedData();
@@ -89,10 +91,9 @@ public class VoiceHandler implements VoicechatPlugin {
         // Calculate audio level in decibels
         double db = AudioUtils.calculateAudioLevel(samples);
 
-        // Resolve Bukkit state, run API hooks, and fire events on the main thread.
-        Bukkit.getScheduler().runTask(plugin, () -> {
-            Player player = Bukkit.getPlayer(playerId);
-            if (player == null || !player.isOnline()) {
+        // Simple Voice Chat receives packets off the player's region thread.
+        player.getScheduler().run(plugin, task -> {
+            if (!player.isOnline()) {
                 return;
             }
 
@@ -120,7 +121,7 @@ public class VoiceHandler implements VoicechatPlugin {
 
             VoiceDetectedEvent voiceEvent = new VoiceDetectedEvent(player, playerLoc, context.getEffectiveDecibels());
             Bukkit.getPluginManager().callEvent(voiceEvent);
-        });
+        }, null);
     }
 
     public VoicechatApi getVoicechatApi() {

@@ -50,7 +50,9 @@ public class VoiceCommand implements CommandExecutor {
                     sender.sendMessage(ChatColor.RED + "Usage: /voicelistener toggle <hostile|neutral|peaceful|warden|sculk>");
                     return true;
                 }
-                handleToggle(sender, args[1]);
+                synchronized (plugin) {
+                    handleToggle(sender, args[1]);
+                }
                 break;
 
             case "status":

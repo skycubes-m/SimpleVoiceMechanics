@@ -17,7 +17,7 @@ Realistic mob reactions to voice in Minecraft. Uses Simple Voice Chat for dynami
 | Category | Reaction | Threshold | Special Features |
 |----------|----------|-----------|------------------|
 | **Hostile** | Attack | -40 dB | Target player, **alert nearby allies (NEW)** |
-| **Neutral** | Look (8s) | -35 dB | 60% reaction chance |
+| **Neutral** | Turn toward the speaker | -35 dB | 60% reaction chance |
 | **Peaceful** | Look (10s) | -30 dB | Flee at >-20 dB, Follow when sneaking + eye contact |
 | **Warden** | Anger +15-60 | -20 dB | Volume & distance dependent |
 | **Sculk** | Activate | -20 dB | Only on loud voices |
@@ -43,11 +43,13 @@ Realistic mob reactions to voice in Minecraft. Uses Simple Voice Chat for dynami
 
 ## Requirements
 
-- Minecraft 1.18+ (Paper or compatible)
-- Java 17+
-- [Simple Voice Chat](https://modrinth.com/plugin/simple-voice-chat) Plugin
+- Folia 26.3 (build 28)
+- Java 25
+- [Simple Voice Chat](https://modrinth.com/plugin/simple-voice-chat) 2.6.25 (Bukkit plugin)
 
-**Note:** Sculk Sensors require Minecraft 1.19+
+Voice reactions only consider loaded chunks owned by the speaker's Folia region.
+Neutral mobs, including endermen, can turn toward a voice without changing their target or path.
+If you copy a 1.4.0 `config.yml`, remove `ENDERMAN` from `mob-hearing.neutral-mobs.blacklist` to enable the turn reaction. The config loader preserves existing blacklist entries.
 
 ## Installation
 
@@ -312,22 +314,23 @@ Available service hooks:
 - `registerSculkActivationHook` can cancel individual sculk sensor activations.
 
 Players with `voicelistener.bypass` do not trigger mob or sculk voice mechanics.
+Folia can invoke hook callbacks concurrently on different region threads. Use Folia ownership checks for any additional game state a hook accesses. Fetch the current configuration manager again after a reload.
 
 ## Building
 
 ```bash
-git clone https://github.com/yourusername/SimpleVoiceMechanics.git
+git clone https://github.com/skycubes-m/SimpleVoiceMechanics.git
 cd SimpleVoiceMechanics
 mvn clean package
 ```
 
 ## License
 
-MIT License
+[MIT License](src/main/resources/META-INF/LICENSE). This port is based on [the upstream 1.4.0 source](https://github.com/F02K/SimpleVoiceMechanics/tree/956052d).
 
 ## Credits
 
 - Audio calculation adapted from Simple Voice Chat (henkelmax)
-- Built for Paper
+- Original Simple Voice Mechanics by Tecca and contributors, built for Paper
 - SimpleVoiceChat API
 - Environmental acoustics inspired by real-world sound propagation

@@ -1,7 +1,6 @@
 package de.tecca.simplevoicemechanics.util;
 
 import org.bukkit.Location;
-import org.bukkit.entity.Entity;
 import org.bukkit.entity.EntityType;
 import org.bukkit.entity.Mob;
 import org.bukkit.entity.Player;
@@ -135,27 +134,16 @@ public class MobGroupAlert {
             return 0;
         }
 
-        Collection<Entity> nearbyEntities = mobLoc.getWorld()
-                .getNearbyEntities(mobLoc, safeAlertRange, safeAlertRange, safeAlertRange);
-
         int alertedCount = 0;
 
-        for (Entity entity : nearbyEntities) {
+        for (Mob nearbyMob : RegionMobs.nearby(mobLoc, safeAlertRange)) {
             if (alertedCount >= maxAlerts) {
                 break;
             }
 
-            // Skip if not same mob type
-            if (entity.getType() != mobType) {
+            if (nearbyMob.getType() != mobType || nearbyMob.equals(alertingMob)) {
                 continue;
             }
-
-            // Skip if not a mob or is the alerting mob
-            if (!(entity instanceof Mob) || entity.equals(alertingMob)) {
-                continue;
-            }
-
-            Mob nearbyMob = (Mob) entity;
 
             // Skip if mob already has this target
             if (nearbyMob.getTarget() != null && nearbyMob.getTarget().equals(target)) {

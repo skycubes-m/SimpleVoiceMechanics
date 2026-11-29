@@ -4,6 +4,7 @@ import de.tecca.simplevoicemechanics.SimpleVoiceMechanics;
 import org.bukkit.plugin.Plugin;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Objects;
@@ -15,9 +16,9 @@ import java.util.logging.Level;
 public final class SimpleVoiceMechanicsApiImpl implements SimpleVoiceMechanicsApi {
 
     private final SimpleVoiceMechanics plugin;
-    private final List<DetectionRegistration> detectionHooks = new ArrayList<>();
-    private final List<MobReactionRegistration> mobReactionHooks = new ArrayList<>();
-    private final List<SculkActivationRegistration> sculkActivationHooks = new ArrayList<>();
+    private final List<DetectionRegistration> detectionHooks = Collections.synchronizedList(new ArrayList<>());
+    private final List<MobReactionRegistration> mobReactionHooks = Collections.synchronizedList(new ArrayList<>());
+    private final List<SculkActivationRegistration> sculkActivationHooks = Collections.synchronizedList(new ArrayList<>());
 
     public SimpleVoiceMechanicsApiImpl(SimpleVoiceMechanics plugin) {
         this.plugin = plugin;
@@ -26,16 +27,14 @@ public final class SimpleVoiceMechanicsApiImpl implements SimpleVoiceMechanicsAp
     @Override
     public VoiceHookRegistration registerDetectionHook(Plugin owner, HookPriority priority, VoiceDetectionHook hook) {
         DetectionRegistration registration = new DetectionRegistration(owner, priority, hook);
-        detectionHooks.add(registration);
-        sort(detectionHooks);
+        add(detectionHooks, registration);
         return registration;
     }
 
     @Override
     public VoiceHookRegistration registerMobReactionHook(Plugin owner, HookPriority priority, VoiceMobReactionHook hook) {
         MobReactionRegistration registration = new MobReactionRegistration(owner, priority, hook);
-        mobReactionHooks.add(registration);
-        sort(mobReactionHooks);
+        add(mobReactionHooks, registration);
         return registration;
     }
 
@@ -43,8 +42,7 @@ public final class SimpleVoiceMechanicsApiImpl implements SimpleVoiceMechanicsAp
     public VoiceHookRegistration registerSculkActivationHook(Plugin owner, HookPriority priority,
                                                             VoiceSculkActivationHook hook) {
         SculkActivationRegistration registration = new SculkActivationRegistration(owner, priority, hook);
-        sculkActivationHooks.add(registration);
-        sort(sculkActivationHooks);
+        add(sculkActivationHooks, registration);
         return registration;
     }
 
@@ -110,8 +108,11 @@ public final class SimpleVoiceMechanicsApiImpl implements SimpleVoiceMechanicsAp
         }
     }
 
-    private <T extends AbstractRegistration> void sort(List<T> registrations) {
-        registrations.sort(Comparator.comparingInt(registration -> registration.getPriority().ordinal()));
+    private <T extends AbstractRegistration> void add(List<T> registrations, T registration) {
+        synchronized (registrations) {
+            registrations.add(registration);
+            registrations.sort(Comparator.comparingInt(item -> item.getPriority().ordinal()));
+        }
     }
 
     private <T extends AbstractRegistration> List<T> snapshot(List<T> registrations) {
@@ -138,7 +139,7 @@ public final class SimpleVoiceMechanicsApiImpl implements SimpleVoiceMechanicsAp
 
         private final Plugin owner;
         private final HookPriority priority;
-        private boolean registered = true;
+        private volatile boolean registered = true;
 
         private AbstractRegistration(Plugin owner, HookPriority priority) {
             this.owner = Objects.requireNonNull(owner, "owner");

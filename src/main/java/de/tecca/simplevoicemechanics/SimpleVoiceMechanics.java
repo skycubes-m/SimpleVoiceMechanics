@@ -45,7 +45,7 @@ public final class SimpleVoiceMechanics extends JavaPlugin {
     private VoiceHandler voiceHandler;
 
     /** Manager for plugin configuration */
-    private ConfigManager configManager;
+    private volatile ConfigManager configManager;
 
     /** Public integration API exposed through Bukkit services */
     private SimpleVoiceMechanicsApiImpl api;
@@ -61,8 +61,7 @@ public final class SimpleVoiceMechanics extends JavaPlugin {
         instance = this;
 
         // Initialize configuration
-        configManager = new ConfigManager(this);
-        configManager.loadConfig();
+        reloadMechanicsConfig();
 
         // Register public API service for other plugins
         api = new SimpleVoiceMechanicsApiImpl(this);
@@ -164,6 +163,12 @@ public final class SimpleVoiceMechanics extends JavaPlugin {
      */
     public ConfigManager getConfigManager() {
         return configManager;
+    }
+
+    public synchronized void reloadMechanicsConfig() {
+        ConfigManager loaded = new ConfigManager(this);
+        loaded.loadConfig();
+        configManager = loaded;
     }
 
     /**

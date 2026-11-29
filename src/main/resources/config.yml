@@ -125,11 +125,10 @@ mob-hearing:
       # Chance that a mob will react to voice (0.0 - 1.0)
       reaction-chance: 0.6  # 60% chance to react
       # How long mob looks at player after reacting (seconds)
-      look-duration: 8  # 8 seconds
+      look-duration: 8  # Legacy setting kept for existing configs
       # Cooldown between reactions (seconds)
       reaction-cooldown: 3  # 3 seconds
-    blacklist:
-      - "ENDERMAN"
+    blacklist: []
 
   # ---- Passive/Peaceful Mobs (Never aggressive) ----
   peaceful-mobs:

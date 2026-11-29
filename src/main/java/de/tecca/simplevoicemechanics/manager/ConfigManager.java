@@ -374,7 +374,7 @@ public class ConfigManager {
      * Reloads configuration.
      */
     public void reload() {
-        loadConfig();
+        plugin.reloadMechanicsConfig();
     }
 
     // ==================== GETTERS ====================
@@ -483,21 +483,23 @@ public class ConfigManager {
 
     // Setters for commands
     public void setMobHearingEnabled(boolean enabled) {
-        this.mobHearingEnabled = enabled;
-        config.set(PATH_MOB_HEARING + ".enabled", enabled);
-        plugin.saveConfig();
+        saveToggle(PATH_MOB_HEARING, enabled);
     }
 
     public void setSculkHearingEnabled(boolean enabled) {
-        this.sculkEnabled = enabled;
-        config.set(PATH_SCULK + ".enabled", enabled);
-        plugin.saveConfig();
+        saveToggle(PATH_SCULK, enabled);
     }
 
     public void setEnvironmentalModifiersEnabled(boolean enabled) {
-        this.environmentalModifiersEnabled = enabled;
-        config.set(PATH_ENVIRONMENTAL + ".enabled", enabled);
-        plugin.saveConfig();
+        saveToggle(PATH_ENVIRONMENTAL, enabled);
+    }
+
+    private void saveToggle(String path, boolean enabled) {
+        synchronized (plugin) {
+            plugin.getConfig().set(path + ".enabled", enabled);
+            plugin.saveConfig();
+            plugin.reloadMechanicsConfig();
+        }
     }
 
     public boolean isBiomeModifiersEnabled() {

@@ -1,11 +1,12 @@
 name: SimpleVoiceMechanics
 version: '${project.version}'
 main: de.tecca.simplevoicemechanics.SimpleVoiceMechanics
-api-version: '1.21'
+api-version: '26.3'
+folia-supported: true
 depend: [voicechat]
 author: Tecca
 description: Advanced voice detection mechanics for SimpleVoiceChat
-website: https://github.com/T3CC4/SimpleVoiceMechanics
+website: https://github.com/skycubes-m/SimpleVoiceMechanics
 
 # Commands
 commands:

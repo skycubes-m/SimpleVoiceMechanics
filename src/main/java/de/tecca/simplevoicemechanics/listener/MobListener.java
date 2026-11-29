@@ -17,10 +17,9 @@ import org.bukkit.event.Listener;
 import org.bukkit.metadata.FixedMetadataValue;
 import org.bukkit.potion.PotionEffectType;
 
-import java.util.Collection;
-import java.util.HashMap;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Handles mob reactions to voice detection with category-based behavior.
@@ -55,18 +54,20 @@ public class MobListener implements Listener {
     private final SimpleVoiceMechanics plugin;
 
     // Tracks which mobs are currently following which players
-    private final Map<UUID, UUID> followingMobs = new HashMap<>();
-    private final Map<UUID, Long> followStartTime = new HashMap<>();
+    private final Map<UUID, Follow> followingMobs = new ConcurrentHashMap<>();
 
     // Reaction cooldowns to prevent rapid re-triggering
-    private final Map<UUID, Long> reactionCooldowns = new HashMap<>();
+    private final Map<UUID, Long> reactionCooldowns = new ConcurrentHashMap<>();
 
     // Hostile mobs investigating invisible players by last heard location
-    private final Map<UUID, HostileInvestigation> hostileInvestigations = new HashMap<>();
+    private final Map<UUID, HostileInvestigation> hostileInvestigations = new ConcurrentHashMap<>();
 
     public MobListener(SimpleVoiceMechanics plugin) {
         this.plugin = plugin;
-        startFollowCleanupTask();
+        Bukkit.getGlobalRegionScheduler().runAtFixedRate(plugin, task -> {
+            long cutoff = System.currentTimeMillis() - 30000L;
+            reactionCooldowns.entrySet().removeIf(entry -> entry.getValue() < cutoff);
+        }, 20L, 20L);
     }
 
     /**
@@ -85,19 +86,26 @@ public class MobListener implements Listener {
         Player player = event.getPlayer();
 
         // Only detect Survival/Adventure players
-        if (!isValidGameMode(player)) {
+        if (!Bukkit.isOwnedByCurrentRegion(player) || !isValidGameMode(player)) {
             return;
         }
 
-        Location loc = event.getLocation();
+        Location loc = event.getLocation().clone();
         double decibels = event.getDecibels();
         boolean isSneaking = player.isSneaking();
 
         // Apply environmental modifiers
         double modifiedDecibels = applyEnvironmentalModifiers(player, decibels);
 
-        // Process all nearby mobs
-        processNearbyMobs(player, loc, isSneaking, modifiedDecibels);
+        if (loc.getWorld() == player.getWorld()) {
+            Bukkit.getRegionScheduler().execute(plugin, loc, () -> {
+                if (Bukkit.isOwnedByCurrentRegion(player) && player.isOnline() &&
+                        loc.getWorld() == player.getWorld() && isValidGameMode(player) &&
+                        plugin.getConfigManager().isMobHearingEnabled()) {
+                    processNearbyMobs(player, loc, isSneaking, modifiedDecibels);
+                }
+            });
+        }
     }
 
     /**
@@ -197,11 +205,11 @@ public class MobListener implements Listener {
         makeMobLookAt(mob, target);
 
         // Schedule stop looking after duration
-        Bukkit.getScheduler().runTaskLater(plugin, () -> {
+        mob.getScheduler().runDelayed(plugin, task -> {
             if (mob.isValid()) {
                 mob.getPathfinder().stopPathfinding();
             }
-        }, durationTicks);
+        }, null, Math.max(1L, durationTicks));
     }
 
     /**
@@ -227,18 +235,8 @@ public class MobListener implements Listener {
 
         double maxCheckRange = calculateMaxMobCheckRange(player, decibels, config);
 
-        World world = loc.getWorld();
-        if (world == null) {
-            return;
-        }
-
-        Collection<Entity> nearbyEntities = world
-                .getNearbyEntities(loc, maxCheckRange, maxCheckRange, maxCheckRange);
-
-        for (Entity entity : nearbyEntities) {
-            if (entity instanceof Mob) {
-                processMob((Mob) entity, player, loc, isSneaking, decibels);
-            }
+        for (Mob mob : RegionMobs.nearby(loc, maxCheckRange)) {
+            processMob(mob, player, loc, isSneaking, decibels);
         }
     }
 
@@ -250,12 +248,14 @@ public class MobListener implements Listener {
         ConfigManager config = plugin.getConfigManager();
 
         // Determine mob category and process accordingly
-        if (type == EntityType.WARDEN && config.isWardenEnabled()) {
-            processWarden((Warden) mob, player, playerLoc, decibels);
-        } else if (MobCategory.isHostile(type)) {
-            processHostileMob(mob, player, playerLoc, decibels);
+        if (type == EntityType.WARDEN) {
+            if (config.isWardenEnabled()) {
+                processWarden((Warden) mob, player, playerLoc, decibels);
+            }
         } else if (MobCategory.isNeutral(type)) {
             processNeutralMob(mob, player, playerLoc, decibels);
+        } else if (MobCategory.isHostile(type)) {
+            processHostileMob(mob, player, playerLoc, decibels);
         } else if (MobCategory.isPeaceful(type)) {
             processPeacefulMob(mob, player, playerLoc, isSneaking, decibels);
         }
@@ -486,10 +486,19 @@ public class MobListener implements Listener {
 
         Location target = heardLocation.clone();
         clearInvestigationTarget(mob, player);
-        hostileInvestigations.put(
-                mob.getUniqueId(),
-                new HostileInvestigation(player.getUniqueId(), target, System.currentTimeMillis())
-        );
+        UUID mobId = mob.getUniqueId();
+        if (hostileInvestigations.put(mobId, new HostileInvestigation(player, target, System.currentTimeMillis())) == null) {
+            var task = mob.getScheduler().runAtFixedRate(plugin, scheduled -> {
+                if (updateHostileInvestigation(mob, hostileInvestigations.get(mobId))) {
+                    hostileInvestigations.remove(mobId);
+                    scheduled.cancel();
+                }
+            }, () -> hostileInvestigations.remove(mobId), 20L, 20L);
+            if (task == null) {
+                hostileInvestigations.remove(mobId);
+                return false;
+            }
+        }
         mob.getPathfinder().moveTo(target);
         return true;
     }
@@ -501,24 +510,18 @@ public class MobListener implements Listener {
                                              DetectionResult detection, double decibels,
                                              int maxAlerts, double alertRange) {
         Location mobLoc = alertingMob.getLocation();
-        World world = mobLoc.getWorld();
-        if (world == null) {
-            return 0;
-        }
-
         double safeAlertRange = Math.max(0.0, alertRange);
         int alerted = 0;
 
-        for (Entity entity : world.getNearbyEntities(mobLoc, safeAlertRange, safeAlertRange, safeAlertRange)) {
+        for (Mob nearbyMob : RegionMobs.nearby(mobLoc, safeAlertRange)) {
             if (alerted >= maxAlerts) {
                 break;
             }
 
-            if (!(entity instanceof Mob) || entity.equals(alertingMob) || entity.getType() != alertingMob.getType()) {
+            if (nearbyMob.equals(alertingMob) || nearbyMob.getType() != alertingMob.getType()) {
                 continue;
             }
 
-            Mob nearbyMob = (Mob) entity;
             if (!MobCondition.canAttack(nearbyMob)) {
                 continue;
             }
@@ -579,9 +582,9 @@ public class MobListener implements Listener {
         // Set cooldown to prevent immediate re-reaction
         setReactionCooldown(mob);
 
-        // Make mob look at player with duration (only if can look)
-        if (config.shouldNeutralLookAtPlayer() && MobCondition.canLookAt(mob)) {
-            makeMobLookAtWithDuration(mob, player.getLocation(), config.getNeutralLookDurationTicks());
+        // Leave vanilla pathfinding and anger alone for neutral mobs.
+        if (config.shouldNeutralLookAtPlayer() && mob.getTarget() == null && MobCondition.canLookAt(mob)) {
+            makeMobLookAt(mob, playerLoc);
         }
 
         // Debug logging
@@ -715,12 +718,12 @@ public class MobListener implements Listener {
         mob.getPathfinder().moveTo(fleeTarget);
 
         int fleeDurationTicks = config.getFleeDurationTicks();
-        Bukkit.getScheduler().runTaskLater(plugin, () -> {
+        mob.getScheduler().runDelayed(plugin, task -> {
             if (mob.isValid()) {
                 mob.removeMetadata(FLEE_META_KEY, plugin);
                 mob.getPathfinder().stopPathfinding();
             }
-        }, fleeDurationTicks);
+        }, null, Math.max(1L, fleeDurationTicks));
     }
 
     /**
@@ -805,10 +808,9 @@ public class MobListener implements Listener {
      */
     private void makeMobLookAt(Mob mob, Location target) {
         Location mobLoc = mob.getLocation();
-        Location direction = target.clone().subtract(mobLoc);
-
-        mobLoc.setDirection(direction.toVector());
-        mob.teleport(mobLoc);
+        mobLoc.setDirection(target.toVector().subtract(mobLoc.toVector()));
+        mob.setRotation(mobLoc.getYaw(), mobLoc.getPitch());
+        mob.lookAt(target, 180, 180);
     }
 
     /**
@@ -816,141 +818,71 @@ public class MobListener implements Listener {
      */
     private void startFollowing(Mob mob, Player player) {
         UUID mobId = mob.getUniqueId();
-        UUID playerId = player.getUniqueId();
+        if (followingMobs.put(mobId, new Follow(player, System.currentTimeMillis())) == null) {
+            var task = mob.getScheduler().runAtFixedRate(plugin, scheduled -> {
+                Follow follow = followingMobs.get(mobId);
+                ConfigManager config = plugin.getConfigManager();
+                if (follow == null || System.currentTimeMillis() - follow.startTime() > config.getFollowDuration() * 1000L ||
+                        !isLocalPlayer(mob, follow.player()) || !MobCondition.canFollow(mob) ||
+                        mob.getLocation().distance(follow.player().getLocation()) > config.getFollowMaxDistance()) {
+                    followingMobs.remove(mobId);
+                    reactionCooldowns.remove(mobId);
+                    mob.removeMetadata(FOLLOW_META_KEY, plugin);
+                    mob.removeMetadata(FOLLOW_PLAYER_KEY, plugin);
+                    mob.getPathfinder().stopPathfinding();
+                    scheduled.cancel();
+                    return;
+                }
 
-        followingMobs.put(mobId, playerId);
-        followStartTime.put(mobId, System.currentTimeMillis());
+                mob.getPathfinder().moveTo(follow.player().getLocation());
+            }, () -> followingMobs.remove(mobId), 20L, 20L);
+            if (task == null) {
+                followingMobs.remove(mobId);
+                return;
+            }
+        }
 
         mob.setMetadata(FOLLOW_META_KEY, new FixedMetadataValue(plugin, true));
-        mob.setMetadata(FOLLOW_PLAYER_KEY, new FixedMetadataValue(plugin, playerId.toString()));
-    }
-
-    /**
-     * Starts background task to manage following mobs.
-     */
-    private void startFollowCleanupTask() {
-        Bukkit.getScheduler().runTaskTimer(plugin, () -> {
-            long currentTime = System.currentTimeMillis();
-            ConfigManager config = plugin.getConfigManager();
-            long maxDuration = config.getFollowDuration() * 1000L;
-            double maxDistance = config.getFollowMaxDistance();
-
-            followingMobs.entrySet().removeIf(entry -> {
-                UUID mobId = entry.getKey();
-                UUID playerId = entry.getValue();
-
-                Long startTime = followStartTime.get(mobId);
-                if (startTime == null || (currentTime - startTime) > maxDuration) {
-                    cleanupMob(mobId);
-                    return true;
-                }
-
-                Entity mobEntity = Bukkit.getEntity(mobId);
-                Player player = Bukkit.getPlayer(playerId);
-
-                if (mobEntity == null || player == null || !player.isOnline()) {
-                    cleanupMob(mobId);
-                    return true;
-                }
-
-                if (mobEntity instanceof Mob) {
-                    Mob mob = (Mob) mobEntity;
-
-                    if (!MobCondition.canFollow(mob)) {
-                        cleanupMob(mobId);
-                        return true;
-                    }
-
-                    double distance = mob.getLocation().distance(player.getLocation());
-
-                    if (distance > maxDistance) {
-                        cleanupMob(mobId);
-                        return true;
-                    }
-
-                    mob.getPathfinder().moveTo(player.getLocation());
-                }
-
-                return false;
-            });
-
-            reactionCooldowns.entrySet().removeIf(entry -> {
-                Entity entity = Bukkit.getEntity(entry.getKey());
-                return entity == null || !entity.isValid() || (currentTime - entry.getValue()) > 30000L;
-            });
-
-            updateHostileInvestigations(currentTime, config);
-        }, 20L, 20L);
+        mob.setMetadata(FOLLOW_PLAYER_KEY, new FixedMetadataValue(plugin, player.getUniqueId().toString()));
     }
 
     /**
      * Updates hostile mobs investigating invisible players by last heard location.
      */
-    private void updateHostileInvestigations(long currentTime, ConfigManager config) {
+    private boolean updateHostileInvestigation(Mob mob, HostileInvestigation investigation) {
+        if (investigation == null || !mob.isValid()) {
+            return true;
+        }
+
+        ConfigManager config = plugin.getConfigManager();
+        Player player = investigation.player;
+        Location heardLocation = investigation.heardLocation;
         long timeoutMs = config.getInvisiblePlayerInvestigationTimeout() * 1000L;
         double movementTolerance = config.getInvisiblePlayerMovementTolerance();
+        if (System.currentTimeMillis() - investigation.startTime > timeoutMs || !isLocalPlayer(mob, player) ||
+                !Bukkit.isOwnedByCurrentRegion(heardLocation) || !isInvisible(player) ||
+                InvestigationMath.hasMovedBeyondTolerance(player.getLocation().distanceSquared(heardLocation),
+                        movementTolerance)) {
+            clearInvestigationTarget(mob, player);
+            return true;
+        }
 
-        hostileInvestigations.entrySet().removeIf(entry -> {
-            UUID mobId = entry.getKey();
-            HostileInvestigation investigation = entry.getValue();
-            Entity mobEntity = Bukkit.getEntity(mobId);
-            Player player = Bukkit.getPlayer(investigation.getPlayerId());
+        mob.getPathfinder().moveTo(heardLocation);
 
-            if (!(mobEntity instanceof Mob) || !mobEntity.isValid() || player == null || !player.isOnline()) {
-                return true;
+        if (config.shouldInvisiblePlayerAttackIfStillThere() && !investigation.targetedPlayer &&
+                !InvestigationMath.hasMovedBeyondTolerance(mob.getLocation().distanceSquared(heardLocation),
+                        INVESTIGATION_ARRIVAL_DISTANCE)) {
+            mob.setTarget(player);
+            investigation.targetedPlayer = true;
+            if (config.isDetectionLoggingEnabled()) {
+                plugin.getLogger().info("Hostile " + mob.getType() + " attacked invisible player still at last heard location");
             }
+        }
+        return false;
+    }
 
-            Mob mob = (Mob) mobEntity;
-            Location heardLocation = investigation.getHeardLocation();
-
-            if ((currentTime - investigation.getStartTime()) > timeoutMs) {
-                clearInvestigationTarget(mob, player);
-                return true;
-            }
-
-            if (player.getWorld() == null || heardLocation.getWorld() == null ||
-                    !player.getWorld().equals(heardLocation.getWorld())) {
-                clearInvestigationTarget(mob, player);
-                return true;
-            }
-
-            if (!isInvisible(player)) {
-                clearInvestigationTarget(mob, player);
-                return true;
-            }
-
-            double movedDistanceSquared = player.getLocation().distanceSquared(heardLocation);
-            if (InvestigationMath.hasMovedBeyondTolerance(movedDistanceSquared, movementTolerance)) {
-                clearInvestigationTarget(mob, player);
-                return true;
-            }
-
-            mob.getPathfinder().moveTo(heardLocation);
-
-            if (!config.shouldInvisiblePlayerAttackIfStillThere()) {
-                return false;
-            }
-
-            if (mob.getLocation().getWorld() == null || !mob.getLocation().getWorld().equals(heardLocation.getWorld())) {
-                clearInvestigationTarget(mob, player);
-                return true;
-            }
-
-            double arrivalDistanceSquared = mob.getLocation().distanceSquared(heardLocation);
-            if (!investigation.hasTargetedPlayer() &&
-                    !InvestigationMath.hasMovedBeyondTolerance(arrivalDistanceSquared, INVESTIGATION_ARRIVAL_DISTANCE)) {
-                mob.setTarget(player);
-                investigation.setTargetedPlayer(true);
-                if (config.isDetectionLoggingEnabled()) {
-                    plugin.getLogger().info(String.format(
-                            "Hostile %s attacked invisible player still at last heard location",
-                            mob.getType()
-                    ));
-                }
-            }
-
-            return false;
-        });
+    private boolean isLocalPlayer(Mob mob, Player player) {
+        return Bukkit.isOwnedByCurrentRegion(player) && player.isOnline() && mob.getWorld() == player.getWorld();
     }
 
     /**
@@ -962,58 +894,22 @@ public class MobListener implements Listener {
         }
     }
 
-    /**
-     * Cleans up mob following state.
-     */
-    private void cleanupMob(UUID mobId) {
-        Entity entity = Bukkit.getEntity(mobId);
-        if (entity != null) {
-            entity.removeMetadata(FOLLOW_META_KEY, plugin);
-            entity.removeMetadata(FOLLOW_PLAYER_KEY, plugin);
-
-            if (entity instanceof Mob) {
-                ((Mob) entity).getPathfinder().stopPathfinding();
-            }
-        }
-
-        followStartTime.remove(mobId);
-        reactionCooldowns.remove(mobId);
-        hostileInvestigations.remove(mobId);
-    }
+    private record Follow(Player player, long startTime) {}
 
     /**
      * State for hostile mobs investigating invisible players.
      */
     private static final class HostileInvestigation {
-        private final UUID playerId;
+        private final Player player;
         private final Location heardLocation;
         private final long startTime;
         private boolean targetedPlayer;
 
-        private HostileInvestigation(UUID playerId, Location heardLocation, long startTime) {
-            this.playerId = playerId;
+        private HostileInvestigation(Player player, Location heardLocation, long startTime) {
+            this.player = player;
             this.heardLocation = heardLocation;
             this.startTime = startTime;
         }
 
-        private UUID getPlayerId() {
-            return playerId;
-        }
-
-        private Location getHeardLocation() {
-            return heardLocation;
-        }
-
-        private long getStartTime() {
-            return startTime;
-        }
-
-        private boolean hasTargetedPlayer() {
-            return targetedPlayer;
-        }
-
-        private void setTargetedPlayer(boolean targetedPlayer) {
-            this.targetedPlayer = targetedPlayer;
-        }
     }
 }
