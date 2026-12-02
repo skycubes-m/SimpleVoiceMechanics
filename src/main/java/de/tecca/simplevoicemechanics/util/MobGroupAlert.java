@@ -3,10 +3,14 @@ package de.tecca.simplevoicemechanics.util;
 import org.bukkit.Bukkit;
 import org.bukkit.Location;
 import org.bukkit.entity.EntityType;
+import org.bukkit.entity.LivingEntity;
 import org.bukkit.entity.Mob;
 import org.bukkit.entity.Player;
 
 import java.util.*;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
+import java.util.function.Predicate;
 
 /**
  * Utility class for mob group alert mechanics.
@@ -152,42 +156,65 @@ public class MobGroupAlert {
             return 0;
         }
 
-        int alertedCount = 0;
+        return processCandidates(
+                RegionMobs.nearby(mobLoc, safeAlertRange),
+                maxAlerts,
+                () -> isLocalReactionPair(alertingMob, target, expectedTargetLocation),
+                candidate -> Bukkit.isOwnedByCurrentRegion(candidate) && candidate.isValid(),
+                candidate -> {
+                    if (candidate.getType() != mobType || candidate.equals(alertingMob)) {
+                        return false;
+                    }
 
-        for (Mob nearbyMob : RegionMobs.nearby(mobLoc, safeAlertRange)) {
+                    // Skip if mob already has this target.
+                    LivingEntity currentTarget = candidate.getTarget();
+                    if (currentTarget != null && currentTarget.equals(target)) {
+                        return false;
+                    }
+
+                    return MobCondition.canAttack(candidate);
+                },
+                candidate -> candidate.setTarget(target)
+        );
+    }
+
+    /**
+     * Applies same-region reactions to a materialized candidate list. A stale candidate is skipped;
+     * loss of ownership by the speaker/origin pair ends the pass before any further candidate access.
+     */
+    static <T> int processCandidates(Iterable<T> candidates, int maxAlerts,
+                                     BooleanSupplier originTargetValid,
+                                     Predicate<T> candidateOwnedAndValid,
+                                     Predicate<T> eligible,
+                                     Consumer<T> reaction) {
+        if (maxAlerts <= 0) {
+            return 0;
+        }
+
+        int alertedCount = 0;
+        for (T candidate : candidates) {
             if (alertedCount >= maxAlerts) {
                 break;
             }
-
-            if (!isLocalReactionPair(alertingMob, target, expectedTargetLocation) ||
-                    !Bukkit.isOwnedByCurrentRegion(nearbyMob) || !nearbyMob.isValid()) {
+            if (!originTargetValid.getAsBoolean()) {
                 break;
             }
-
-            if (nearbyMob.getType() != mobType || nearbyMob.equals(alertingMob)) {
+            if (!candidateOwnedAndValid.test(candidate)) {
                 continue;
             }
-
-            // Skip if mob already has this target
-            if (nearbyMob.getTarget() != null && nearbyMob.getTarget().equals(target)) {
+            if (!eligible.test(candidate)) {
                 continue;
             }
-
-            // Skip if mob cannot attack
-            if (!MobCondition.canAttack(nearbyMob)) {
-                continue;
-            }
-
-            if (!isLocalReactionPair(alertingMob, target, expectedTargetLocation) ||
-                    !Bukkit.isOwnedByCurrentRegion(nearbyMob) || !nearbyMob.isValid()) {
+            if (!originTargetValid.getAsBoolean()) {
                 break;
             }
+            if (!candidateOwnedAndValid.test(candidate)) {
+                continue;
+            }
 
-            // Alert the mob
-            nearbyMob.setTarget(target);
+            reaction.accept(candidate);
             alertedCount++;
         }
-
         return alertedCount;
     }
 
