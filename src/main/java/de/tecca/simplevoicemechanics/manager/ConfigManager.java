@@ -1,15 +1,23 @@
 package de.tecca.simplevoicemechanics.manager;
 
 import de.tecca.simplevoicemechanics.SimpleVoiceMechanics;
+import org.bukkit.configuration.ConfigurationSection;
+import org.bukkit.configuration.InvalidConfigurationException;
 import org.bukkit.configuration.file.FileConfiguration;
+import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.entity.EntityType;
 
 import java.util.HashSet;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 
 /**
- * Manages plugin configuration with range-based detection system.
+ * Loads and exposes immutable configuration snapshots with a range-based detection system.
  *
  * <p>Handles:
  * <ul>
@@ -34,6 +42,9 @@ public class ConfigManager {
 
     private final SimpleVoiceMechanics plugin;
     private FileConfiguration config;
+    private String serializedConfig;
+    private final boolean frozenSnapshot;
+    private boolean loaded;
 
     // Global detection settings
     private double defaultMaxRange;
@@ -117,6 +128,8 @@ public class ConfigManager {
     // Mob group alerts
     private boolean mobGroupAlertEnabled;
     private int maxMobAlerts;
+    private double groupAlertRangeDefault = 16.0;
+    private Map<String, Double> groupAlertRanges = new HashMap<>();
 
     // Sculk performance
     private int sculkMaxScanRadius;
@@ -133,21 +146,177 @@ public class ConfigManager {
 
     public ConfigManager(SimpleVoiceMechanics plugin) {
         this.plugin = plugin;
+        this.frozenSnapshot = false;
+    }
+
+    private ConfigManager(ConfigManager source) {
+        this.plugin = source.plugin;
+        this.frozenSnapshot = true;
+        this.loaded = true;
+        this.serializedConfig = source.serializedConfig;
+
+        this.defaultMaxRange = source.defaultMaxRange;
+        this.defaultMinRange = source.defaultMinRange;
+        this.defaultFalloffCurve = source.defaultFalloffCurve;
+        this.mobHearingEnabled = source.mobHearingEnabled;
+
+        this.hostileMobsEnabled = source.hostileMobsEnabled;
+        this.hostileMaxRange = source.hostileMaxRange;
+        this.hostileMinRange = source.hostileMinRange;
+        this.hostileFalloffCurve = source.hostileFalloffCurve;
+        this.hostileVolumeThresholdDb = source.hostileVolumeThresholdDb;
+        this.hostileBlacklist = immutableCopy(source.hostileBlacklist);
+        this.invisiblePlayerInvestigationEnabled = source.invisiblePlayerInvestigationEnabled;
+        this.invisiblePlayerMovementTolerance = source.invisiblePlayerMovementTolerance;
+        this.invisiblePlayerInvestigationTimeout = source.invisiblePlayerInvestigationTimeout;
+        this.invisiblePlayerAttackIfStillThere = source.invisiblePlayerAttackIfStillThere;
+
+        this.neutralMobsEnabled = source.neutralMobsEnabled;
+        this.neutralLookAtPlayer = source.neutralLookAtPlayer;
+        this.neutralMaxRange = source.neutralMaxRange;
+        this.neutralMinRange = source.neutralMinRange;
+        this.neutralFalloffCurve = source.neutralFalloffCurve;
+        this.neutralVolumeThresholdDb = source.neutralVolumeThresholdDb;
+        this.neutralReactionChance = source.neutralReactionChance;
+        this.neutralLookDuration = source.neutralLookDuration;
+        this.neutralReactionCooldown = source.neutralReactionCooldown;
+        this.neutralBlacklist = immutableCopy(source.neutralBlacklist);
+
+        this.peacefulMobsEnabled = source.peacefulMobsEnabled;
+        this.peacefulLookAtPlayer = source.peacefulLookAtPlayer;
+        this.peacefulMaxRange = source.peacefulMaxRange;
+        this.peacefulMinRange = source.peacefulMinRange;
+        this.peacefulFalloffCurve = source.peacefulFalloffCurve;
+        this.peacefulVolumeThresholdDb = source.peacefulVolumeThresholdDb;
+        this.peacefulReactionChance = source.peacefulReactionChance;
+        this.peacefulLookDuration = source.peacefulLookDuration;
+        this.peacefulReactionCooldown = source.peacefulReactionCooldown;
+        this.peacefulBlacklist = immutableCopy(source.peacefulBlacklist);
+        this.fleeEnabled = source.fleeEnabled;
+        this.fleeVolumeDb = source.fleeVolumeDb;
+        this.fleeDistance = source.fleeDistance;
+        this.fleeDuration = source.fleeDuration;
+        this.followWhenSneakingEnabled = source.followWhenSneakingEnabled;
+        this.requireEyeContact = source.requireEyeContact;
+        this.eyeContactRange = source.eyeContactRange;
+        this.eyeContactMemory = source.eyeContactMemory;
+        this.followDuration = source.followDuration;
+        this.followMaxDistance = source.followMaxDistance;
+
+        this.wardenEnabled = source.wardenEnabled;
+        this.wardenMaxRange = source.wardenMaxRange;
+        this.wardenMinRange = source.wardenMinRange;
+        this.wardenFalloffCurve = source.wardenFalloffCurve;
+        this.wardenVolumeThresholdDb = source.wardenVolumeThresholdDb;
+
+        this.sculkEnabled = source.sculkEnabled;
+        this.sculkMaxRange = source.sculkMaxRange;
+        this.sculkMinRange = source.sculkMinRange;
+        this.sculkFalloffCurve = source.sculkFalloffCurve;
+        this.sculkVolumeThresholdDb = source.sculkVolumeThresholdDb;
+        this.sculkCooldown = source.sculkCooldown;
+        this.sculkVibrationParticle = source.sculkVibrationParticle;
+        this.sculkVibrationMinArrivalTicks = source.sculkVibrationMinArrivalTicks;
+        this.sculkVibrationMaxArrivalTicks = source.sculkVibrationMaxArrivalTicks;
+        this.sculkMaxScanRadius = source.sculkMaxScanRadius;
+
+        this.environmentalModifiersEnabled = source.environmentalModifiersEnabled;
+        this.biomeModifiersEnabled = source.biomeModifiersEnabled;
+        this.timeModifiersEnabled = source.timeModifiersEnabled;
+        this.mobGroupAlertEnabled = source.mobGroupAlertEnabled;
+        this.maxMobAlerts = source.maxMobAlerts;
+        this.groupAlertRangeDefault = source.groupAlertRangeDefault;
+        this.groupAlertRanges = Collections.unmodifiableMap(new HashMap<>(source.groupAlertRanges));
+
+        this.audioLoggingEnabled = source.audioLoggingEnabled;
+        this.rangeLoggingEnabled = source.rangeLoggingEnabled;
+        this.detectionLoggingEnabled = source.detectionLoggingEnabled;
+        this.wardenLoggingEnabled = source.wardenLoggingEnabled;
+        this.sculkLoggingEnabled = source.sculkLoggingEnabled;
+        this.peacefulLoggingEnabled = source.peacefulLoggingEnabled;
+        this.environmentalLoggingEnabled = source.environmentalLoggingEnabled;
+        this.groupAlertLoggingEnabled = source.groupAlertLoggingEnabled;
+    }
+
+    /**
+     * Immutable copy used by a logical voice event. The manager instance returned by
+     * {@link SimpleVoiceMechanics#getConfigManager()} is itself one of these snapshots.
+     */
+    public static final class ConfigSnapshot extends ConfigManager {
+        private ConfigSnapshot(ConfigManager source) {
+            super(source);
+        }
+    }
+
+    /** Volatile publication point shared by plugin reloads and hot-path readers. */
+    public static final class SnapshotReference {
+        private volatile ConfigSnapshot current;
+
+        public ConfigSnapshot get() {
+            return current;
+        }
+
+        public void publish(ConfigSnapshot snapshot) {
+            current = Objects.requireNonNull(snapshot, "snapshot");
+        }
+    }
+
+    /**
+     * Captures this manager's values as an immutable snapshot. Published snapshots are never
+     * changed by reloads or toggle writes.
+     */
+    public ConfigSnapshot snapshot() {
+        if (this instanceof ConfigSnapshot configSnapshot) {
+            return configSnapshot;
+        }
+        if (!loaded) {
+            throw new IllegalStateException("Configuration has not been loaded");
+        }
+        return new ConfigSnapshot(this);
     }
 
     /**
      * Loads configuration from disk.
      */
     public void loadConfig() {
-        ConfigUpdater.update(plugin.getDataFolder(), plugin.getResource("config.yml"), plugin.getLogger());
-        plugin.reloadConfig();
-        config = plugin.getConfig();
+        if (frozenSnapshot) {
+            if (plugin == null) {
+                throw new IllegalStateException("This configuration snapshot has no plugin reload source");
+            }
+            plugin.reloadMechanicsConfig();
+            return;
+        }
+        if (plugin == null) {
+            throw new IllegalStateException("A plugin is required to load configuration from disk");
+        }
 
+        plugin.runSerializedConfigUpdate(() -> {
+            ConfigUpdater.update(plugin.getDataFolder(), plugin.getResource("config.yml"), plugin.getLogger());
+            plugin.reloadConfig();
+            loadFrom(plugin.getConfig());
+        });
+    }
+
+    private void loadFrom(FileConfiguration source) {
+        config = source;
         loadGlobalSettings();
         loadMobHearingSettings();
         loadSculkSettings();
         loadEnvironmentalSettings();
         loadDebugSettings();
+        serializedConfig = source.saveToString();
+        config = null;
+        loaded = true;
+    }
+
+    static ConfigSnapshot snapshotFrom(FileConfiguration source) {
+        ConfigManager manager = new ConfigManager((SimpleVoiceMechanics) null);
+        manager.loadFrom(source);
+        return manager.snapshot();
+    }
+
+    private static Set<EntityType> immutableCopy(Set<EntityType> values) {
+        return Collections.unmodifiableSet(new HashSet<>(values == null ? Set.of() : values));
     }
 
     /**
@@ -201,6 +370,22 @@ public class ConfigManager {
         String groupAlertPath = path + ".group-alert";
         mobGroupAlertEnabled = config.getBoolean(groupAlertPath + ".enabled", true);
         maxMobAlerts = readNonNegativeInt(groupAlertPath + ".max-alerts", 5);
+        loadGroupAlertRanges(groupAlertPath + ".ranges");
+    }
+
+    private void loadGroupAlertRanges(String rangesPath) {
+        groupAlertRangeDefault = readNonNegativeDouble(rangesPath + ".default", 16.0);
+        Map<String, Double> ranges = new HashMap<>();
+        ConfigurationSection section = config.getConfigurationSection(rangesPath);
+        if (section != null) {
+            for (String mobType : section.getKeys(false)) {
+                if (!mobType.equalsIgnoreCase("default")) {
+                    ranges.put(mobType.toLowerCase(Locale.ROOT),
+                            readNonNegativeDouble(rangesPath + "." + mobType, groupAlertRangeDefault));
+                }
+            }
+        }
+        groupAlertRanges = ranges;
     }
 
     /**
@@ -363,7 +548,9 @@ public class ConfigManager {
                 EntityType type = EntityType.valueOf(typeName.toUpperCase());
                 blacklist.add(type);
             } catch (IllegalArgumentException e) {
-                plugin.getLogger().warning("Invalid entity type in blacklist: " + typeName);
+                if (plugin != null) {
+                    plugin.getLogger().warning("Invalid entity type in blacklist: " + typeName);
+                }
             }
         }
 
@@ -475,10 +662,24 @@ public class ConfigManager {
     public double getVolumeThresholdDb() { return hostileVolumeThresholdDb; }  // Use category-specific
 
     /**
-     * Gets the raw FileConfiguration for debug settings.
+     * Gets a detached copy of the loaded YAML configuration. Mutating this copy does not change
+     * the live snapshot or write to disk; use the controlled setters or reload command to update it.
      */
     public FileConfiguration getConfig() {
-        return config;
+        String yaml = serializedConfig;
+        if (yaml == null && plugin != null) {
+            yaml = plugin.getConfig().saveToString();
+        }
+        YamlConfiguration copy = new YamlConfiguration();
+        if (yaml == null || yaml.isEmpty()) {
+            return copy;
+        }
+        try {
+            copy.loadFromString(yaml);
+        } catch (InvalidConfigurationException exception) {
+            throw new IllegalStateException("The loaded configuration snapshot is invalid", exception);
+        }
+        return copy;
     }
 
     // Setters for commands
@@ -495,11 +696,10 @@ public class ConfigManager {
     }
 
     private void saveToggle(String path, boolean enabled) {
-        synchronized (plugin) {
-            plugin.getConfig().set(path + ".enabled", enabled);
-            plugin.saveConfig();
-            plugin.reloadMechanicsConfig();
+        if (plugin == null) {
+            throw new IllegalStateException("This configuration snapshot has no plugin update source");
         }
+        plugin.setMechanicsSetting(path + ".enabled", enabled);
     }
 
     public boolean isBiomeModifiersEnabled() {
@@ -520,8 +720,10 @@ public class ConfigManager {
     }
 
     public double getGroupAlertRange(String mobType) {
-        String path = "mob-hearing.hostile-mobs.group-alert.ranges." + mobType.toLowerCase();
-        return readNonNegativeDouble(path, 16.0);
+        if (mobType == null) {
+            return groupAlertRangeDefault;
+        }
+        return groupAlertRanges.getOrDefault(mobType.toLowerCase(Locale.ROOT), groupAlertRangeDefault);
     }
 
     // Debug

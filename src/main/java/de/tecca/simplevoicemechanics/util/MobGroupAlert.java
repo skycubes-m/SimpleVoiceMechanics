@@ -1,5 +1,6 @@
 package de.tecca.simplevoicemechanics.util;
 
+import org.bukkit.Bukkit;
 import org.bukkit.Location;
 import org.bukkit.entity.EntityType;
 import org.bukkit.entity.Mob;
@@ -109,6 +110,9 @@ public class MobGroupAlert {
      * @return number of mobs alerted
      */
     public static int alertNearbyMobs(Mob alertingMob, Player target, int maxAlerts) {
+        if (!isOwnedAndValid(alertingMob, target)) {
+            return 0;
+        }
         return alertNearbyMobs(alertingMob, target, maxAlerts, getAlertRange(alertingMob.getType()));
     }
 
@@ -122,6 +126,20 @@ public class MobGroupAlert {
      * @return number of mobs alerted
      */
     public static int alertNearbyMobs(Mob alertingMob, Player target, int maxAlerts, double alertRange) {
+        if (!isOwnedAndValid(alertingMob, target)) {
+            return 0;
+        }
+        return alertNearbyMobs(alertingMob, target, maxAlerts, alertRange, target.getLocation().clone());
+    }
+
+    /**
+     * Same-region variant for a voice reaction that already captured its target position.
+     */
+    public static int alertNearbyMobs(Mob alertingMob, Player target, int maxAlerts, double alertRange,
+                                     Location expectedTargetLocation) {
+        if (maxAlerts <= 0 || !isLocalReactionPair(alertingMob, target, expectedTargetLocation)) {
+            return 0;
+        }
         EntityType mobType = alertingMob.getType();
 
         if (!isSocialMob(mobType)) {
@@ -141,6 +159,11 @@ public class MobGroupAlert {
                 break;
             }
 
+            if (!isLocalReactionPair(alertingMob, target, expectedTargetLocation) ||
+                    !Bukkit.isOwnedByCurrentRegion(nearbyMob) || !nearbyMob.isValid()) {
+                break;
+            }
+
             if (nearbyMob.getType() != mobType || nearbyMob.equals(alertingMob)) {
                 continue;
             }
@@ -155,12 +178,39 @@ public class MobGroupAlert {
                 continue;
             }
 
+            if (!isLocalReactionPair(alertingMob, target, expectedTargetLocation) ||
+                    !Bukkit.isOwnedByCurrentRegion(nearbyMob) || !nearbyMob.isValid()) {
+                break;
+            }
+
             // Alert the mob
             nearbyMob.setTarget(target);
             alertedCount++;
         }
 
         return alertedCount;
+    }
+
+    private static boolean isOwnedAndValid(Mob alertingMob, Player target) {
+        if (alertingMob == null || target == null ||
+                !Bukkit.isOwnedByCurrentRegion(alertingMob) || !Bukkit.isOwnedByCurrentRegion(target)) {
+            return false;
+        }
+        return alertingMob.isValid() && target.isValid() && target.isOnline() &&
+                alertingMob.getWorld() == target.getWorld();
+    }
+
+    private static boolean isLocalReactionPair(Mob alertingMob, Player target, Location expectedTargetLocation) {
+        if (expectedTargetLocation == null || expectedTargetLocation.getWorld() == null ||
+                !isOwnedAndValid(alertingMob, target)) {
+            return false;
+        }
+        Location currentTargetLocation = target.getLocation();
+        return currentTargetLocation.getWorld() == expectedTargetLocation.getWorld() &&
+                currentTargetLocation.getX() == expectedTargetLocation.getX() &&
+                currentTargetLocation.getY() == expectedTargetLocation.getY() &&
+                currentTargetLocation.getZ() == expectedTargetLocation.getZ() &&
+                alertingMob.getWorld() == expectedTargetLocation.getWorld();
     }
 
     /**
