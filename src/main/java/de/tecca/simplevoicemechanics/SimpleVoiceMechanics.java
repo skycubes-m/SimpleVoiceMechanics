@@ -8,9 +8,12 @@ import de.tecca.simplevoicemechanics.handler.VoiceHandler;
 import de.tecca.simplevoicemechanics.listener.MobListener;
 import de.tecca.simplevoicemechanics.listener.SculkListener;
 import de.tecca.simplevoicemechanics.manager.ConfigManager;
+import de.tecca.simplevoicemechanics.manager.ConfigUpdateCoordinator;
 import org.bukkit.command.PluginCommand;
 import org.bukkit.plugin.java.JavaPlugin;
 import org.bukkit.plugin.ServicePriority;
+
+import java.util.Set;
 
 /**
  * Main plugin class for SimpleVoiceMechanics.
@@ -38,6 +41,16 @@ import org.bukkit.plugin.ServicePriority;
  */
 public final class SimpleVoiceMechanics extends JavaPlugin {
 
+    private static final Set<String> TOGGLE_PATHS = Set.of(
+            "mob-hearing.enabled",
+            "mob-hearing.hostile-mobs.enabled",
+            "mob-hearing.neutral-mobs.enabled",
+            "mob-hearing.peaceful-mobs.enabled",
+            "mob-hearing.warden.enabled",
+            "sculk-hearing.enabled",
+            "environmental-modifiers.enabled"
+    );
+
     /** Singleton instance of the plugin */
     private static SimpleVoiceMechanics instance;
 
@@ -45,7 +58,8 @@ public final class SimpleVoiceMechanics extends JavaPlugin {
     private VoiceHandler voiceHandler;
 
     /** Manager for plugin configuration */
-    private volatile ConfigManager configManager;
+    private final ConfigManager.SnapshotReference configManager = new ConfigManager.SnapshotReference();
+    private final ConfigUpdateCoordinator configUpdateCoordinator = new ConfigUpdateCoordinator();
 
     /** Public integration API exposed through Bukkit services */
     private SimpleVoiceMechanicsApiImpl api;
@@ -157,18 +171,63 @@ public final class SimpleVoiceMechanics extends JavaPlugin {
     }
 
     /**
-     * Gets the configuration manager.
+     * Gets the current immutable configuration snapshot. Changes made to a detached YAML copy
+     * returned by {@link ConfigManager#getConfig()} do not affect runtime settings; use the
+     * controlled setters or reload command to update configuration.
      *
-     * @return the config manager
+     * @return the currently published configuration snapshot
      */
     public ConfigManager getConfigManager() {
-        return configManager;
+        return configManager.get();
     }
 
-    public synchronized void reloadMechanicsConfig() {
+    public void reloadMechanicsConfig() {
+        runSerializedConfigUpdate(this::reloadMechanicsConfigLocked);
+    }
+
+    private void reloadMechanicsConfigLocked() {
         ConfigManager loaded = new ConfigManager(this);
         loaded.loadConfig();
-        configManager = loaded;
+        configManager.publish(loaded.snapshot());
+    }
+
+    /**
+     * Internal coordination hook used by ConfigManager so public reloads and plugin toggles use
+     * the same serialized write boundary.
+     */
+    public void runSerializedConfigUpdate(Runnable action) {
+        configUpdateCoordinator.runSerialized(action);
+    }
+
+    /**
+     * Writes one supported toggle and publishes its replacement snapshot while serialized with
+     * reloads and other toggle writes.
+     */
+    public void setMechanicsSetting(String path, boolean enabled) {
+        if (!TOGGLE_PATHS.contains(path)) {
+            throw new IllegalArgumentException("Unsupported mechanics setting: " + path);
+        }
+        runSerializedConfigUpdate(() -> {
+            getConfig().set(path, enabled);
+            saveConfig();
+            reloadMechanicsConfigLocked();
+        });
+    }
+
+    /**
+     * Atomically flips one supported toggle and returns its new value.
+     */
+    public boolean toggleMechanicsSetting(String path) {
+        if (!TOGGLE_PATHS.contains(path)) {
+            throw new IllegalArgumentException("Unsupported mechanics setting: " + path);
+        }
+        return configUpdateCoordinator.callSerialized(() -> {
+            boolean enabled = !getConfig().getBoolean(path);
+            getConfig().set(path, enabled);
+            saveConfig();
+            reloadMechanicsConfigLocked();
+            return enabled;
+        });
     }
 
     /**

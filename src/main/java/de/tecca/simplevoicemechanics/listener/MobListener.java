@@ -20,6 +20,8 @@ import org.bukkit.potion.PotionEffectType;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Handles mob reactions to voice detection with category-based behavior.
@@ -61,6 +63,7 @@ public class MobListener implements Listener {
 
     // Hostile mobs investigating invisible players by last heard location
     private final Map<UUID, HostileInvestigation> hostileInvestigations = new ConcurrentHashMap<>();
+    private final AtomicLong hostileInvestigationOrder = new AtomicLong();
 
     public MobListener(SimpleVoiceMechanics plugin) {
         this.plugin = plugin;
@@ -79,47 +82,54 @@ public class MobListener implements Listener {
             return;
         }
 
-        if (!plugin.getConfigManager().isMobHearingEnabled()) {
+        Player player = event.getPlayer();
+        Location eventLocation = event.getLocation();
+        if (!VoiceEventOwnership.isSupported(
+                player,
+                eventLocation,
+                candidate -> Bukkit.isOwnedByCurrentRegion(candidate),
+                location -> Bukkit.isOwnedByCurrentRegion(location))) {
             return;
         }
 
-        Player player = event.getPlayer();
+        if (!player.isOnline() || !player.isValid() || player.getWorld() != eventLocation.getWorld()) {
+            return;
+        }
+
+        // The event position is validated, but the live player position is the canonical snapshot
+        // used for all mechanics so movement before dispatch cannot mix old coordinates with new state.
+        Location playerLoc = player.getLocation().clone();
+        if (playerLoc.getWorld() != eventLocation.getWorld() || !Bukkit.isOwnedByCurrentRegion(playerLoc)) {
+            return;
+        }
 
         // Only detect Survival/Adventure players
-        if (!Bukkit.isOwnedByCurrentRegion(player) || !isValidGameMode(player)) {
+        if (!isValidGameMode(player)) {
             return;
         }
 
-        Location loc = event.getLocation().clone();
+        ConfigManager.ConfigSnapshot config = event.captureConfigSnapshot(plugin.getConfigManager());
+        if (!config.isMobHearingEnabled()) {
+            return;
+        }
+
         double decibels = event.getDecibels();
         boolean isSneaking = player.isSneaking();
 
         // Apply environmental modifiers
-        double modifiedDecibels = applyEnvironmentalModifiers(player, decibels);
-
-        if (loc.getWorld() == player.getWorld()) {
-            Bukkit.getRegionScheduler().execute(plugin, loc, () -> {
-                if (Bukkit.isOwnedByCurrentRegion(player) && player.isOnline() &&
-                        loc.getWorld() == player.getWorld() && isValidGameMode(player) &&
-                        plugin.getConfigManager().isMobHearingEnabled()) {
-                    processNearbyMobs(player, loc, isSneaking, modifiedDecibels);
-                }
-            });
-        }
+        double modifiedDecibels = applyEnvironmentalModifiers(playerLoc, decibels, config);
+        processNearbyMobs(player, playerLoc, isSneaking, modifiedDecibels, config);
     }
 
     /**
      * Applies environmental modifiers (biome + time) to audio level.
      */
-    private double applyEnvironmentalModifiers(Player player, double decibels) {
-        ConfigManager config = plugin.getConfigManager();
-
+    private double applyEnvironmentalModifiers(Location loc, double decibels, ConfigManager.ConfigSnapshot config) {
         if (!config.isBiomeModifiersEnabled() && !config.isTimeModifiersEnabled()) {
             return decibels;
         }
 
-        World world = player.getWorld();
-        Location loc = player.getLocation();
+        World world = loc.getWorld();
 
         double adjustment = 0.0;
 
@@ -138,7 +148,7 @@ public class MobListener implements Listener {
         double modified = decibels - adjustment;
 
         // Debug logging
-        if (plugin.getConfigManager().isEnvironmentalLoggingEnabled()) {
+        if (config.isEnvironmentalLoggingEnabled()) {
             plugin.getLogger().info(String.format(
                     "Environmental modifiers | Original: %.1f dB | Adjustment: %+.1f dB | Modified: %.1f dB",
                     decibels, adjustment, modified
@@ -151,21 +161,18 @@ public class MobListener implements Listener {
     /**
      * Applies environmental range multiplier.
      */
-    private double applyRangeMultiplier(Player player, double baseRange) {
-        ConfigManager config = plugin.getConfigManager();
-
+    private double applyRangeMultiplier(Location location, double baseRange, ConfigManager.ConfigSnapshot config) {
         if (!config.isBiomeModifiersEnabled() && !config.isTimeModifiersEnabled()) {
             return baseRange;
         }
 
-        World world = player.getWorld();
-        Location loc = player.getLocation();
+        World world = location.getWorld();
 
         double multiplier = 1.0;
 
         // Biome modifiers
         if (config.isBiomeModifiersEnabled()) {
-            Biome biome = loc.getBlock().getBiome();
+            Biome biome = location.getBlock().getBiome();
             multiplier *= BiomeModifier.getRangeMultiplier(biome);
         }
 
@@ -221,6 +228,38 @@ public class MobListener implements Listener {
     }
 
     /**
+     * Checks entity ownership before reading either entity, then ensures a callback did not move
+     * the speaker away from the location used to calculate this reaction.
+     */
+    private boolean isLocalReactionPair(Player player, Mob mob, Location expectedPlayerLocation) {
+        if (player == null || mob == null || expectedPlayerLocation == null ||
+                expectedPlayerLocation.getWorld() == null ||
+                !Bukkit.isOwnedByCurrentRegion(player) || !Bukkit.isOwnedByCurrentRegion(mob)) {
+            return false;
+        }
+        if (!player.isOnline() || !player.isValid() || !mob.isValid() || !isValidGameMode(player)) {
+            return false;
+        }
+
+        Location currentPlayerLocation = player.getLocation();
+        return currentPlayerLocation.getWorld() == expectedPlayerLocation.getWorld() &&
+                currentPlayerLocation.getX() == expectedPlayerLocation.getX() &&
+                currentPlayerLocation.getY() == expectedPlayerLocation.getY() &&
+                currentPlayerLocation.getZ() == expectedPlayerLocation.getZ() &&
+                mob.getWorld() == expectedPlayerLocation.getWorld();
+    }
+
+    /**
+     * Keeps a group investigation tied to both its original alerting mob and the candidate being
+     * investigated. Check the origin first so a stale alert stops before candidate state is read.
+     */
+    private boolean isLocalInvestigationPair(Player player, Mob alertOrigin, Mob candidate,
+                                             Location expectedPlayerLocation) {
+        return isLocalReactionPair(player, alertOrigin, expectedPlayerLocation) &&
+                (alertOrigin == candidate || isLocalReactionPair(player, candidate, expectedPlayerLocation));
+    }
+
+    /**
      * Checks if the player is currently invisible.
      */
     private boolean isInvisible(Player player) {
@@ -230,46 +269,47 @@ public class MobListener implements Listener {
     /**
      * Processes all mobs near the voice location.
      */
-    private void processNearbyMobs(Player player, Location loc, boolean isSneaking, double decibels) {
-        ConfigManager config = plugin.getConfigManager();
-
-        double maxCheckRange = calculateMaxMobCheckRange(player, decibels, config);
+    private void processNearbyMobs(Player player, Location loc, boolean isSneaking, double decibels,
+                                   ConfigManager.ConfigSnapshot config) {
+        double maxCheckRange = calculateMaxMobCheckRange(loc, decibels, config);
 
         for (Mob mob : RegionMobs.nearby(loc, maxCheckRange)) {
-            processMob(mob, player, loc, isSneaking, decibels);
+            if (!isLocalReactionPair(player, mob, loc)) {
+                continue;
+            }
+            processMob(mob, player, loc, isSneaking, decibels, config);
         }
     }
 
     /**
      * Processes a single mob's reaction to voice.
      */
-    private void processMob(Mob mob, Player player, Location playerLoc, boolean isSneaking, double decibels) {
+    private void processMob(Mob mob, Player player, Location playerLoc, boolean isSneaking, double decibels,
+                            ConfigManager.ConfigSnapshot config) {
         EntityType type = mob.getType();
-        ConfigManager config = plugin.getConfigManager();
 
         // Determine mob category and process accordingly
         if (type == EntityType.WARDEN) {
             if (config.isWardenEnabled()) {
-                processWarden((Warden) mob, player, playerLoc, decibels);
+                processWarden((Warden) mob, player, playerLoc, decibels, config);
             }
         } else if (MobCategory.isNeutral(type)) {
-            processNeutralMob(mob, player, playerLoc, decibels);
+            processNeutralMob(mob, player, playerLoc, decibels, config);
         } else if (MobCategory.isHostile(type)) {
-            processHostileMob(mob, player, playerLoc, decibels);
+            processHostileMob(mob, player, playerLoc, decibels, config);
         } else if (MobCategory.isPeaceful(type)) {
-            processPeacefulMob(mob, player, playerLoc, isSneaking, decibels);
+            processPeacefulMob(mob, player, playerLoc, isSneaking, decibels, config);
         }
     }
 
     /**
      * Processes Warden special behavior.
      */
-    private void processWarden(Warden warden, Player player, Location playerLoc, double decibels) {
-        ConfigManager config = plugin.getConfigManager();
-
+    private void processWarden(Warden warden, Player player, Location playerLoc, double decibels,
+                               ConfigManager.ConfigSnapshot config) {
         double distance = warden.getLocation().distance(playerLoc);
-        double maxRange = applyRangeMultiplier(player, config.getWardenMaxRange());
-        double minRange = applyRangeMultiplier(player, config.getWardenMinRange());
+        double maxRange = applyRangeMultiplier(playerLoc, config.getWardenMaxRange(), config);
+        double minRange = applyRangeMultiplier(playerLoc, config.getWardenMinRange(), config);
         double falloffCurve = config.getWardenFalloffCurve();
         double volumeThresholdDb = config.getWardenVolumeThresholdDb();
         DetectionResult detection = DetectionService.calculate(
@@ -281,9 +321,9 @@ public class MobListener implements Listener {
         }
 
         VoiceMobReactionContext context = callMobReactionHooks(
-                player, warden, MobReactionType.WARDEN_ANGER, detection, decibels
+                player, warden, MobReactionType.WARDEN_ANGER, detection, decibels, playerLoc
         );
-        if (context == null) {
+        if (context == null || !isLocalReactionPair(player, warden, playerLoc)) {
             return;
         }
 
@@ -292,6 +332,9 @@ public class MobListener implements Listener {
                 distance, minRange, maxRange, context.getEffectiveDecibels(), volumeThresholdDb
         );
         warden.increaseAnger(player, angerIncrease);
+        if (!isLocalReactionPair(player, warden, playerLoc)) {
+            return;
+        }
 
         // Debug logging
         if (config.isWardenLoggingEnabled()) {
@@ -306,12 +349,12 @@ public class MobListener implements Listener {
     /**
      * Calculates the largest entity search radius needed by enabled mob categories.
      */
-    private double calculateMaxMobCheckRange(Player player, double decibels, ConfigManager config) {
+    private double calculateMaxMobCheckRange(Location playerLoc, double decibels, ConfigManager.ConfigSnapshot config) {
         double maxCheckRange = 0.0;
 
         if (config.isHostileMobsEnabled()) {
             maxCheckRange = Math.max(maxCheckRange, RangeCalculator.calculateEffectiveRange(
-                    applyRangeMultiplier(player, config.getHostileMaxRange()),
+                    applyRangeMultiplier(playerLoc, config.getHostileMaxRange(), config),
                     decibels,
                     config.getHostileVolumeThresholdDb()
             ));
@@ -319,7 +362,7 @@ public class MobListener implements Listener {
 
         if (config.isNeutralMobsEnabled()) {
             maxCheckRange = Math.max(maxCheckRange, RangeCalculator.calculateEffectiveRange(
-                    applyRangeMultiplier(player, config.getNeutralMaxRange()),
+                    applyRangeMultiplier(playerLoc, config.getNeutralMaxRange(), config),
                     decibels,
                     config.getNeutralVolumeThresholdDb()
             ));
@@ -327,7 +370,7 @@ public class MobListener implements Listener {
 
         if (config.isPeacefulMobsEnabled()) {
             maxCheckRange = Math.max(maxCheckRange, RangeCalculator.calculateEffectiveRange(
-                    applyRangeMultiplier(player, config.getPeacefulMaxRange()),
+                    applyRangeMultiplier(playerLoc, config.getPeacefulMaxRange(), config),
                     decibels,
                     config.getPeacefulVolumeThresholdDb()
             ));
@@ -335,7 +378,7 @@ public class MobListener implements Listener {
 
         if (config.isWardenEnabled()) {
             maxCheckRange = Math.max(maxCheckRange, RangeCalculator.calculateEffectiveRange(
-                    applyRangeMultiplier(player, config.getWardenMaxRange()),
+                    applyRangeMultiplier(playerLoc, config.getWardenMaxRange(), config),
                     decibels,
                     config.getWardenVolumeThresholdDb()
             ));
@@ -347,9 +390,8 @@ public class MobListener implements Listener {
     /**
      * Processes hostile mob behavior with group alerting.
      */
-    private void processHostileMob(Mob mob, Player player, Location playerLoc, double decibels) {
-        ConfigManager config = plugin.getConfigManager();
-
+    private void processHostileMob(Mob mob, Player player, Location playerLoc, double decibels,
+                                   ConfigManager.ConfigSnapshot config) {
         if (!config.isHostileMobsEnabled()) {
             return;
         }
@@ -364,8 +406,8 @@ public class MobListener implements Listener {
         }
 
         double distance = mob.getLocation().distance(playerLoc);
-        double maxRange = applyRangeMultiplier(player, config.getHostileMaxRange());
-        double minRange = applyRangeMultiplier(player, config.getHostileMinRange());
+        double maxRange = applyRangeMultiplier(playerLoc, config.getHostileMaxRange(), config);
+        double minRange = applyRangeMultiplier(playerLoc, config.getHostileMinRange(), config);
         double falloffCurve = config.getHostileFalloffCurve();
         double volumeThresholdDb = config.getHostileVolumeThresholdDb();
         DetectionResult detection = DetectionService.calculate(
@@ -382,9 +424,9 @@ public class MobListener implements Listener {
         }
 
         VoiceMobReactionContext targetContext = callMobReactionHooks(
-                player, mob, MobReactionType.HOSTILE_TARGET, detection, decibels
+                player, mob, MobReactionType.HOSTILE_TARGET, detection, decibels, playerLoc
         );
-        if (targetContext == null) {
+        if (targetContext == null || !isLocalReactionPair(player, mob, playerLoc)) {
             return;
         }
 
@@ -393,12 +435,17 @@ public class MobListener implements Listener {
             mob.setTarget(player);
         }
 
+        if (!isLocalReactionPair(player, mob, playerLoc)) {
+            return;
+        }
+
         // NEW FEATURE: Mob group alerting
         if (config.isMobGroupAlertEnabled() && MobGroupAlert.isSocialMob(mob.getType())) {
             VoiceMobReactionContext groupContext = callMobReactionHooks(
-                    player, mob, MobReactionType.GROUP_ALERT, detection, targetContext.getEffectiveDecibels()
+                    player, mob, MobReactionType.GROUP_ALERT, detection, targetContext.getEffectiveDecibels(),
+                    playerLoc
             );
-            if (groupContext == null) {
+            if (groupContext == null || !isLocalReactionPair(player, mob, playerLoc)) {
                 return;
             }
 
@@ -407,7 +454,11 @@ public class MobListener implements Listener {
                     MobGroupAlert.calculateAlertCount(distance, minRange, maxRange)
             );
             double alertRange = config.getGroupAlertRange(mob.getType().name());
-            int alerted = MobGroupAlert.alertNearbyMobs(mob, player, maxAlerts, alertRange);
+            int alerted = MobGroupAlert.alertNearbyMobs(mob, player, maxAlerts, alertRange, playerLoc);
+
+            if (!isLocalReactionPair(player, mob, playerLoc)) {
+                return;
+            }
 
             if (alerted > 0 && config.isGroupAlertLoggingEnabled()) {
                 plugin.getLogger().info(String.format(
@@ -431,16 +482,18 @@ public class MobListener implements Listener {
      * Processes hostile detection for invisible players using last-heard-location investigation.
      */
     private void processInvisibleHostileMob(Mob mob, Player player, Location heardLocation,
-                                            DetectionResult detection, double decibels, ConfigManager config) {
-        if (!startHostileInvestigation(mob, player, heardLocation, detection, decibels)) {
+                                            DetectionResult detection, double decibels,
+                                            ConfigManager.ConfigSnapshot config) {
+        if (!startHostileInvestigation(mob, mob, player, heardLocation, detection, decibels, config)) {
             return;
         }
 
-        if (config.isMobGroupAlertEnabled() && MobGroupAlert.isSocialMob(mob.getType())) {
+        if (isLocalReactionPair(player, mob, heardLocation) && config.isMobGroupAlertEnabled() &&
+                MobGroupAlert.isSocialMob(mob.getType())) {
             VoiceMobReactionContext groupContext = callMobReactionHooks(
-                    player, mob, MobReactionType.GROUP_ALERT, detection, decibels
+                    player, mob, MobReactionType.GROUP_ALERT, detection, decibels, heardLocation
             );
-            if (groupContext == null) {
+            if (groupContext == null || !isLocalReactionPair(player, mob, heardLocation)) {
                 return;
             }
 
@@ -453,7 +506,13 @@ public class MobListener implements Listener {
                     )
             );
             double alertRange = config.getGroupAlertRange(mob.getType().name());
-            int alerted = alertNearbyMobsToInvestigate(mob, player, heardLocation, detection, decibels, maxAlerts, alertRange);
+            int alerted = alertNearbyMobsToInvestigate(
+                    mob, player, heardLocation, detection, decibels, maxAlerts, alertRange, config
+            );
+
+            if (!isLocalReactionPair(player, mob, heardLocation)) {
+                return;
+            }
 
             if (alerted > 0 && config.isGroupAlertLoggingEnabled()) {
                 plugin.getLogger().info(String.format(
@@ -475,19 +534,43 @@ public class MobListener implements Listener {
     /**
      * Starts last-heard-location investigation if integration hooks allow it.
      */
-    private boolean startHostileInvestigation(Mob mob, Player player, Location heardLocation,
-                                             DetectionResult detection, double decibels) {
+    private boolean startHostileInvestigation(Mob mob, Mob alertOrigin, Player player, Location heardLocation,
+                                             DetectionResult detection, double decibels,
+                                             ConfigManager.ConfigSnapshot config) {
+        if (!isLocalInvestigationPair(player, alertOrigin, mob, heardLocation)) {
+            return false;
+        }
+        UUID mobId = mob.getUniqueId();
+        long requestOrder = hostileInvestigationOrder.incrementAndGet();
         VoiceMobReactionContext context = callMobReactionHooks(
-                player, mob, MobReactionType.HOSTILE_INVESTIGATE, detection, decibels
+                player, mob, MobReactionType.HOSTILE_INVESTIGATE, detection, decibels, heardLocation
         );
-        if (context == null) {
+        if (context == null || !isLocalInvestigationPair(player, alertOrigin, mob, heardLocation) ||
+                hasNewerHostileInvestigation(mobId, requestOrder)) {
             return false;
         }
 
         Location target = heardLocation.clone();
         clearInvestigationTarget(mob, player);
-        UUID mobId = mob.getUniqueId();
-        if (hostileInvestigations.put(mobId, new HostileInvestigation(player, target, System.currentTimeMillis())) == null) {
+        if (!isLocalInvestigationPair(player, alertOrigin, mob, heardLocation) ||
+                hasNewerHostileInvestigation(mobId, requestOrder)) {
+            return false;
+        }
+        HostileInvestigation investigation = new HostileInvestigation(
+                player, target, System.currentTimeMillis(), requestOrder
+        );
+        AtomicBoolean scheduleInvestigation = new AtomicBoolean();
+        HostileInvestigation published = hostileInvestigations.compute(mobId, (id, current) -> {
+            if (current != null && current.requestOrder > requestOrder) {
+                return current;
+            }
+            scheduleInvestigation.set(current == null);
+            return investigation;
+        });
+        if (published != investigation) {
+            return false;
+        }
+        if (scheduleInvestigation.get()) {
             var task = mob.getScheduler().runAtFixedRate(plugin, scheduled -> {
                 if (updateHostileInvestigation(mob, hostileInvestigations.get(mobId))) {
                     hostileInvestigations.remove(mobId);
@@ -495,12 +578,27 @@ public class MobListener implements Listener {
                 }
             }, () -> hostileInvestigations.remove(mobId), 20L, 20L);
             if (task == null) {
-                hostileInvestigations.remove(mobId);
+                hostileInvestigations.remove(mobId, investigation);
+                return false;
+            }
+            if (!isLocalInvestigationPair(player, alertOrigin, mob, heardLocation)) {
+                if (hostileInvestigations.remove(mobId, investigation)) {
+                    task.cancel();
+                }
                 return false;
             }
         }
+        if (!isLocalInvestigationPair(player, alertOrigin, mob, heardLocation) ||
+                hasNewerHostileInvestigation(mobId, requestOrder)) {
+            return false;
+        }
         mob.getPathfinder().moveTo(target);
         return true;
+    }
+
+    private boolean hasNewerHostileInvestigation(UUID mobId, long requestOrder) {
+        HostileInvestigation current = hostileInvestigations.get(mobId);
+        return current != null && current.requestOrder > requestOrder;
     }
 
     /**
@@ -508,7 +606,11 @@ public class MobListener implements Listener {
      */
     private int alertNearbyMobsToInvestigate(Mob alertingMob, Player player, Location heardLocation,
                                              DetectionResult detection, double decibels,
-                                             int maxAlerts, double alertRange) {
+                                             int maxAlerts, double alertRange,
+                                             ConfigManager.ConfigSnapshot config) {
+        if (!isLocalReactionPair(player, alertingMob, heardLocation)) {
+            return 0;
+        }
         Location mobLoc = alertingMob.getLocation();
         double safeAlertRange = Math.max(0.0, alertRange);
         int alerted = 0;
@@ -518,7 +620,11 @@ public class MobListener implements Listener {
                 break;
             }
 
-            if (nearbyMob.equals(alertingMob) || nearbyMob.getType() != alertingMob.getType()) {
+            if (!isLocalReactionPair(player, alertingMob, heardLocation)) {
+                break;
+            }
+            if (!isLocalReactionPair(player, nearbyMob, heardLocation) || nearbyMob.equals(alertingMob) ||
+                    nearbyMob.getType() != alertingMob.getType()) {
                 continue;
             }
 
@@ -526,7 +632,13 @@ public class MobListener implements Listener {
                 continue;
             }
 
-            if (startHostileInvestigation(nearbyMob, player, heardLocation, detection, decibels)) {
+            boolean started = startHostileInvestigation(
+                    nearbyMob, alertingMob, player, heardLocation, detection, decibels, config
+            );
+            if (!isLocalReactionPair(player, alertingMob, heardLocation)) {
+                break;
+            }
+            if (started) {
                 alerted++;
             }
         }
@@ -537,8 +649,8 @@ public class MobListener implements Listener {
     /**
      * Processes neutral mob behavior (look at player).
      */
-    private void processNeutralMob(Mob mob, Player player, Location playerLoc, double decibels) {
-        ConfigManager config = plugin.getConfigManager();
+    private void processNeutralMob(Mob mob, Player player, Location playerLoc, double decibels,
+                                   ConfigManager.ConfigSnapshot config) {
 
         if (!config.isNeutralMobsEnabled()) {
             return;
@@ -554,8 +666,8 @@ public class MobListener implements Listener {
         }
 
         double distance = mob.getLocation().distance(playerLoc);
-        double maxRange = applyRangeMultiplier(player, config.getNeutralMaxRange());
-        double minRange = applyRangeMultiplier(player, config.getNeutralMinRange());
+        double maxRange = applyRangeMultiplier(playerLoc, config.getNeutralMaxRange(), config);
+        double minRange = applyRangeMultiplier(playerLoc, config.getNeutralMinRange(), config);
         double falloffCurve = config.getNeutralFalloffCurve();
         double volumeThresholdDb = config.getNeutralVolumeThresholdDb();
         DetectionResult detection = DetectionService.calculate(
@@ -573,9 +685,9 @@ public class MobListener implements Listener {
         }
 
         VoiceMobReactionContext context = callMobReactionHooks(
-                player, mob, MobReactionType.NEUTRAL_LOOK, detection, decibels
+                player, mob, MobReactionType.NEUTRAL_LOOK, detection, decibels, playerLoc
         );
-        if (context == null) {
+        if (context == null || !isLocalReactionPair(player, mob, playerLoc)) {
             return;
         }
 
@@ -600,8 +712,8 @@ public class MobListener implements Listener {
     /**
      * Processes peaceful mob behavior (look at player, flee from loud noise, follow when sneaking).
      */
-    private void processPeacefulMob(Mob mob, Player player, Location playerLoc, boolean isSneaking, double decibels) {
-        ConfigManager config = plugin.getConfigManager();
+    private void processPeacefulMob(Mob mob, Player player, Location playerLoc, boolean isSneaking, double decibels,
+                                    ConfigManager.ConfigSnapshot config) {
 
         if (!config.isPeacefulMobsEnabled()) {
             return;
@@ -612,8 +724,8 @@ public class MobListener implements Listener {
         }
 
         double distance = mob.getLocation().distance(playerLoc);
-        double maxRange = applyRangeMultiplier(player, config.getPeacefulMaxRange());
-        double minRange = applyRangeMultiplier(player, config.getPeacefulMinRange());
+        double maxRange = applyRangeMultiplier(playerLoc, config.getPeacefulMaxRange(), config);
+        double minRange = applyRangeMultiplier(playerLoc, config.getPeacefulMinRange(), config);
         double falloffCurve = config.getPeacefulFalloffCurve();
         double volumeThresholdDb = config.getPeacefulVolumeThresholdDb();
         DetectionResult detection = DetectionService.calculate(
@@ -634,14 +746,18 @@ public class MobListener implements Listener {
         if (config.isFleeEnabled() && decibels > config.getFleeVolumeDb() &&
                 !mob.hasMetadata(FLEE_META_KEY) && MobCondition.canFlee(mob)) {
             VoiceMobReactionContext context = callMobReactionHooks(
-                    player, mob, MobReactionType.PEACEFUL_FLEE, detection, decibels
+                    player, mob, MobReactionType.PEACEFUL_FLEE, detection, decibels, playerLoc
             );
-            if (context == null) {
+            if (context == null || !isLocalReactionPair(player, mob, playerLoc)) {
                 return;
             }
 
             setReactionCooldown(mob);
-            makeMobFlee(mob, player);
+            makeMobFlee(mob, player, playerLoc, config);
+
+            if (!isLocalReactionPair(player, mob, playerLoc)) {
+                return;
+            }
 
             if (config.isPeacefulLoggingEnabled()) {
                 plugin.getLogger().info(String.format(
@@ -671,21 +787,25 @@ public class MobListener implements Listener {
         // Make mob look at player with duration (only if can look)
         if (config.shouldPeacefulLookAtPlayer() && MobCondition.canLookAt(mob)) {
             VoiceMobReactionContext lookContext = callMobReactionHooks(
-                    player, mob, MobReactionType.PEACEFUL_LOOK, detection, decibels
+                    player, mob, MobReactionType.PEACEFUL_LOOK, detection, decibels, playerLoc
             );
-            if (lookContext != null) {
-                makeMobLookAtWithDuration(mob, player.getLocation(), config.getPeacefulLookDurationTicks());
+            if (lookContext != null && isLocalReactionPair(player, mob, playerLoc)) {
+                makeMobLookAtWithDuration(mob, playerLoc, config.getPeacefulLookDurationTicks());
             }
+        }
+
+        if (!isLocalReactionPair(player, mob, playerLoc)) {
+            return;
         }
 
         // If sneaking: check eye contact requirement and make mob follow (only if can follow)
         if (isSneaking && config.isFollowWhenSneakingEnabled() && MobCondition.canFollow(mob)) {
             if (config.requiresEyeContact()) {
-                if (hasRecentEyeContact(mob, player)) {
-                    startFollowingIfAllowed(mob, player, detection, decibels);
+                if (hasRecentEyeContact(mob, player, config)) {
+                    startFollowingIfAllowed(mob, player, detection, decibels, playerLoc);
                 }
             } else {
-                startFollowingIfAllowed(mob, player, detection, decibels);
+                startFollowingIfAllowed(mob, player, detection, decibels, playerLoc);
             }
         }
 
@@ -704,13 +824,11 @@ public class MobListener implements Listener {
     /**
      * Makes a mob flee from the player.
      */
-    private void makeMobFlee(Mob mob, Player player) {
-        ConfigManager config = plugin.getConfigManager();
-
+    private void makeMobFlee(Mob mob, Player player, Location playerLoc,
+                             ConfigManager.ConfigSnapshot config) {
         mob.setMetadata(FLEE_META_KEY, new FixedMetadataValue(plugin, true));
 
         Location mobLoc = mob.getLocation();
-        Location playerLoc = player.getLocation();
 
         org.bukkit.util.Vector direction = mobLoc.toVector().subtract(playerLoc.toVector()).normalize();
         Location fleeTarget = mobLoc.clone().add(direction.multiply(config.getFleeDistance()));
@@ -732,22 +850,27 @@ public class MobListener implements Listener {
      * @return the context when allowed, or null when cancelled
      */
     private VoiceMobReactionContext callMobReactionHooks(Player player, Mob mob, MobReactionType reactionType,
-                                                        DetectionResult detection, double decibels) {
+                                                        DetectionResult detection, double decibels,
+                                                        Location expectedPlayerLocation) {
+        if (!isLocalReactionPair(player, mob, expectedPlayerLocation)) {
+            return null;
+        }
         VoiceMobReactionContext context = new VoiceMobReactionContext(
                 player, mob, reactionType, detection.getDistance(), detection.getChance(), decibels
         );
         plugin.getApi().callMobReactionHooks(context);
-        return context.isCancelled() ? null : context;
+        return context.isCancelled() || !isLocalReactionPair(player, mob, expectedPlayerLocation) ? null : context;
     }
 
     /**
      * Starts mob following only if integration hooks allow it.
      */
-    private void startFollowingIfAllowed(Mob mob, Player player, DetectionResult detection, double decibels) {
+    private void startFollowingIfAllowed(Mob mob, Player player, DetectionResult detection, double decibels,
+                                         Location expectedPlayerLocation) {
         VoiceMobReactionContext context = callMobReactionHooks(
-                player, mob, MobReactionType.PEACEFUL_FOLLOW, detection, decibels
+                player, mob, MobReactionType.PEACEFUL_FOLLOW, detection, decibels, expectedPlayerLocation
         );
-        if (context != null) {
+        if (context != null && isLocalReactionPair(player, mob, expectedPlayerLocation)) {
             startFollowing(mob, player);
         }
     }
@@ -782,7 +905,7 @@ public class MobListener implements Listener {
     /**
      * Checks if player has recent eye contact with mob.
      */
-    private boolean hasRecentEyeContact(Mob mob, Player player) {
+    private boolean hasRecentEyeContact(Mob mob, Player player, ConfigManager.ConfigSnapshot config) {
         if (!mob.hasMetadata(EYE_CONTACT_META_KEY)) {
             return false;
         }
@@ -798,7 +921,7 @@ public class MobListener implements Listener {
 
         long contactTime = mob.getMetadata(EYE_CONTACT_TIME_KEY).get(0).asLong();
         long currentTime = System.currentTimeMillis();
-        long memoryDurationMs = plugin.getConfigManager().getEyeContactMemoryMs();
+        long memoryDurationMs = config.getEyeContactMemoryMs();
 
         return (currentTime - contactTime) < memoryDurationMs;
     }
@@ -850,7 +973,7 @@ public class MobListener implements Listener {
      * Updates hostile mobs investigating invisible players by last heard location.
      */
     private boolean updateHostileInvestigation(Mob mob, HostileInvestigation investigation) {
-        if (investigation == null || !mob.isValid()) {
+        if (investigation == null || !Bukkit.isOwnedByCurrentRegion(mob) || !mob.isValid()) {
             return true;
         }
 
@@ -873,6 +996,9 @@ public class MobListener implements Listener {
                 !InvestigationMath.hasMovedBeyondTolerance(mob.getLocation().distanceSquared(heardLocation),
                         INVESTIGATION_ARRIVAL_DISTANCE)) {
             mob.setTarget(player);
+            if (!isLocalPlayer(mob, player) || !Bukkit.isOwnedByCurrentRegion(heardLocation)) {
+                return true;
+            }
             investigation.targetedPlayer = true;
             if (config.isDetectionLoggingEnabled()) {
                 plugin.getLogger().info("Hostile " + mob.getType() + " attacked invisible player still at last heard location");
@@ -882,7 +1008,8 @@ public class MobListener implements Listener {
     }
 
     private boolean isLocalPlayer(Mob mob, Player player) {
-        return Bukkit.isOwnedByCurrentRegion(player) && player.isOnline() && mob.getWorld() == player.getWorld();
+        return Bukkit.isOwnedByCurrentRegion(mob) && Bukkit.isOwnedByCurrentRegion(player) &&
+                mob.isValid() && player.isOnline() && player.isValid() && mob.getWorld() == player.getWorld();
     }
 
     /**
@@ -903,12 +1030,14 @@ public class MobListener implements Listener {
         private final Player player;
         private final Location heardLocation;
         private final long startTime;
+        private final long requestOrder;
         private boolean targetedPlayer;
 
-        private HostileInvestigation(Player player, Location heardLocation, long startTime) {
+        private HostileInvestigation(Player player, Location heardLocation, long startTime, long requestOrder) {
             this.player = player;
             this.heardLocation = heardLocation;
             this.startTime = startTime;
+            this.requestOrder = requestOrder;
         }
 
     }

@@ -50,9 +50,7 @@ public class VoiceCommand implements CommandExecutor {
                     sender.sendMessage(ChatColor.RED + "Usage: /voicelistener toggle <hostile|neutral|peaceful|warden|sculk>");
                     return true;
                 }
-                synchronized (plugin) {
-                    handleToggle(sender, args[1]);
-                }
+                handleToggle(sender, args[1]);
                 break;
 
             case "status":
@@ -93,36 +91,25 @@ public class VoiceCommand implements CommandExecutor {
      * Handles the toggle command for features.
      */
     private void handleToggle(CommandSender sender, String feature) {
-        ConfigManager config = plugin.getConfigManager();
-
         switch (feature.toLowerCase()) {
             case "hostile":
-                toggleCategory(sender, "Hostile Mobs",
-                        config.isHostileMobsEnabled(),
-                        "mob-hearing.hostile-mobs.enabled");
+                toggleCategory(sender, "Hostile Mobs", "mob-hearing.hostile-mobs.enabled");
                 break;
 
             case "neutral":
-                toggleCategory(sender, "Neutral Mobs",
-                        config.isNeutralMobsEnabled(),
-                        "mob-hearing.neutral-mobs.enabled");
+                toggleCategory(sender, "Neutral Mobs", "mob-hearing.neutral-mobs.enabled");
                 break;
 
             case "peaceful":
-                toggleCategory(sender, "Peaceful Mobs",
-                        config.isPeacefulMobsEnabled(),
-                        "mob-hearing.peaceful-mobs.enabled");
+                toggleCategory(sender, "Peaceful Mobs", "mob-hearing.peaceful-mobs.enabled");
                 break;
 
             case "warden":
-                toggleCategory(sender, "Warden",
-                        config.isWardenEnabled(),
-                        "mob-hearing.warden.enabled");
+                toggleCategory(sender, "Warden", "mob-hearing.warden.enabled");
                 break;
 
             case "sculk":
-                boolean newSculkState = !config.isSculkEnabled();
-                config.setSculkHearingEnabled(newSculkState);
+                boolean newSculkState = plugin.toggleMechanicsSetting("sculk-hearing.enabled");
                 sender.sendMessage(ChatColor.GREEN + "Sculk Sensors: " +
                         (newSculkState ? ChatColor.GREEN + "enabled" : ChatColor.RED + "disabled"));
                 break;
@@ -137,12 +124,8 @@ public class VoiceCommand implements CommandExecutor {
     /**
      * Toggles a mob category.
      */
-    private void toggleCategory(CommandSender sender, String name, boolean currentState, String configPath) {
-        boolean newState = !currentState;
-        plugin.getConfig().set(configPath, newState);
-        plugin.saveConfig();
-        plugin.getConfigManager().reload();
-
+    private void toggleCategory(CommandSender sender, String name, String configPath) {
+        boolean newState = plugin.toggleMechanicsSetting(configPath);
         sender.sendMessage(ChatColor.GREEN + name + ": " +
                 (newState ? ChatColor.GREEN + "enabled" : ChatColor.RED + "disabled"));
     }

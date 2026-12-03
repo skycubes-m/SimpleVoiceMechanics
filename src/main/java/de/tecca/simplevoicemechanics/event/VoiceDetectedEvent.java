@@ -1,10 +1,13 @@
 package de.tecca.simplevoicemechanics.event;
 
+import de.tecca.simplevoicemechanics.manager.ConfigManager;
 import org.bukkit.Location;
 import org.bukkit.entity.Player;
 import org.bukkit.event.Cancellable;
 import org.bukkit.event.Event;
 import org.bukkit.event.HandlerList;
+
+import java.util.Objects;
 
 /**
  * Event fired when a player's voice is detected above the configured threshold.
@@ -15,6 +18,9 @@ import org.bukkit.event.HandlerList;
  *   <li>The location where voice was detected</li>
  *   <li>The audio level in decibels</li>
  * </ul>
+ *
+ * <p>On Folia, this event must be emitted on the owning region of both the speaker and its
+ * location. Mechanics listeners reject events emitted from an unsupported ownership context.
  *
  * <p>Audio level is measured in decibels (dB) from -127 (silence) to 0 (maximum).
  * Typical values:
@@ -35,6 +41,7 @@ public class VoiceDetectedEvent extends Event implements Cancellable {
     private final Player player;
     private final Location location;
     private final double decibels;
+    private volatile ConfigManager.ConfigSnapshot configSnapshot;
     private boolean cancelled;
 
     /**
@@ -45,9 +52,24 @@ public class VoiceDetectedEvent extends Event implements Cancellable {
      * @param decibels the audio level in decibels (-127 to 0)
      */
     public VoiceDetectedEvent(Player player, Location location, double decibels) {
+        this(player, location, decibels, null);
+    }
+
+    /**
+     * Constructs an event with the configuration snapshot captured for its voice-processing pass.
+     *
+     * @param player the speaking player
+     * @param location the location where voice was detected
+     * @param decibels the audio level in decibels (-127 to 0)
+     * @param configSnapshot the immutable settings snapshot for this event, or {@code null} for
+     *                       externally constructed events
+     */
+    public VoiceDetectedEvent(Player player, Location location, double decibels,
+                              ConfigManager.ConfigSnapshot configSnapshot) {
         this.player = player;
-        this.location = location;
+        this.location = location == null ? null : location.clone();
         this.decibels = decibels;
+        this.configSnapshot = configSnapshot;
     }
 
     /**
@@ -65,7 +87,25 @@ public class VoiceDetectedEvent extends Event implements Cancellable {
      * @return the voice location
      */
     public Location getLocation() {
-        return location;
+        return location == null ? null : location.clone();
+    }
+
+    /**
+     * Returns the snapshot attached by the voice handler, or captures one once for an externally
+     * constructed event. All mechanics listeners for this event therefore observe one generation.
+     */
+    public ConfigManager.ConfigSnapshot captureConfigSnapshot(ConfigManager configManager) {
+        ConfigManager.ConfigSnapshot captured = configSnapshot;
+        if (captured != null) {
+            return captured;
+        }
+        Objects.requireNonNull(configManager, "configManager");
+        synchronized (this) {
+            if (configSnapshot == null) {
+                configSnapshot = configManager.snapshot();
+            }
+            return configSnapshot;
+        }
     }
 
     /**

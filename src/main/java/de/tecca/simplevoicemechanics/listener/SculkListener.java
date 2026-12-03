@@ -9,6 +9,7 @@ import de.tecca.simplevoicemechanics.service.DetectionService;
 import de.tecca.simplevoicemechanics.service.SculkVibrationMath;
 import de.tecca.simplevoicemechanics.util.RangeCalculator;
 import de.tecca.simplevoicemechanics.util.RandomProvider;
+import de.tecca.simplevoicemechanics.util.VoiceEventOwnership;
 import org.bukkit.*;
 import org.bukkit.block.Block;
 import org.bukkit.entity.Player;
@@ -56,22 +57,35 @@ public class SculkListener implements Listener {
             return;
         }
 
-        if (!plugin.getConfigManager().isSculkEnabled()) {
-            logSculkEvent("ignored voice event because sculk hearing is disabled");
+        Player player = event.getPlayer();
+        Location eventLocation = event.getLocation();
+        if (!VoiceEventOwnership.isSupported(
+                player,
+                eventLocation,
+                candidate -> Bukkit.isOwnedByCurrentRegion(candidate),
+                location -> Bukkit.isOwnedByCurrentRegion(location))) {
+            return;
+        }
+        World world = eventLocation.getWorld();
+        if (!player.isOnline() || !player.isValid() || player.getWorld() != world) {
             return;
         }
 
-        Player player = event.getPlayer();
-        Location loc = event.getLocation().clone();
-        World world = loc.getWorld();
-        if (world == null || !Bukkit.isOwnedByCurrentRegion(player) || player.getWorld() != world
-                || !Bukkit.isOwnedByCurrentRegion(loc)) {
+        Location playerLoc = player.getLocation().clone();
+        if (playerLoc.getWorld() != world || !Bukkit.isOwnedByCurrentRegion(playerLoc)) {
+            return;
+        }
+
+        // Validate the event's world/ownership, then use one fresh live location for this reaction.
+        ConfigManager.ConfigSnapshot config = event.captureConfigSnapshot(plugin.getConfigManager());
+        if (!config.isSculkEnabled()) {
+            logSculkEvent("ignored voice event because sculk hearing is disabled", config);
             return;
         }
 
         // Only detect Survival/Adventure players
         if (!isValidGameMode(player)) {
-            logSculkEvent("ignored voice event from " + player.getName() + " in " + player.getGameMode());
+            logSculkEvent("ignored voice event from " + player.getName() + " in " + player.getGameMode(), config);
             return;
         }
 
@@ -85,10 +99,10 @@ public class SculkListener implements Listener {
                 "processing voice event from %s at %.1f dB",
                 player.getName(),
                 decibels
-        ));
+        ), config);
 
         // Search for and activate nearby Sculk Sensors
-        processSculkSensors(player, world, loc, decibels);
+        processSculkSensors(player, world, playerLoc, decibels, config);
     }
 
     /**
@@ -99,11 +113,36 @@ public class SculkListener implements Listener {
         return mode == GameMode.SURVIVAL || mode == GameMode.ADVENTURE;
     }
 
+    private boolean isLocalSculkReaction(Player player, World world, Location expectedPlayerLocation) {
+        if (player == null || world == null || expectedPlayerLocation == null ||
+                expectedPlayerLocation.getWorld() != world ||
+                !Bukkit.isOwnedByCurrentRegion(player) || !Bukkit.isOwnedByCurrentRegion(expectedPlayerLocation)) {
+            return false;
+        }
+        if (!player.isOnline() || !player.isValid() || player.getWorld() != world || !isValidGameMode(player)) {
+            return false;
+        }
+
+        Location currentPlayerLocation = player.getLocation();
+        return currentPlayerLocation.getWorld() == expectedPlayerLocation.getWorld() &&
+                currentPlayerLocation.getX() == expectedPlayerLocation.getX() &&
+                currentPlayerLocation.getY() == expectedPlayerLocation.getY() &&
+                currentPlayerLocation.getZ() == expectedPlayerLocation.getZ();
+    }
+
+    private boolean isLocalSculkReaction(Player player, World world, Location expectedPlayerLocation, Block block) {
+        if (block == null || !isLocalSculkReaction(player, world, expectedPlayerLocation) ||
+                !Bukkit.isOwnedByCurrentRegion(block)) {
+            return false;
+        }
+        return block.getWorld() == world && world.isChunkLoaded(block.getX() >> 4, block.getZ() >> 4);
+    }
+
     /**
      * Processes all Sculk Sensors within range.
      */
-    private void processSculkSensors(Player player, World world, Location loc, double decibels) {
-        ConfigManager config = plugin.getConfigManager();
+    private void processSculkSensors(Player player, World world, Location loc, double decibels,
+                                     ConfigManager.ConfigSnapshot config) {
         double maxRange = config.getSculkMaxRange();
         double volumeThresholdDb = config.getSculkVolumeThresholdDb();
         if (decibels < volumeThresholdDb) {
@@ -120,7 +159,7 @@ public class SculkListener implements Listener {
                     "scan skipped because effective sculk radius is %.2f blocks at %.1f dB",
                     effectiveMaxRange,
                     decibels
-            ));
+            ), config);
             return;
         }
 
@@ -129,7 +168,7 @@ public class SculkListener implements Listener {
                 searchRadius,
                 decibels,
                 volumeThresholdDb
-        ));
+        ), config);
 
         int baseX = loc.getBlockX();
         int baseY = loc.getBlockY();
@@ -142,6 +181,9 @@ public class SculkListener implements Listener {
         // shortcut: search the speaker's region only, use per-region scans for cross-region hearing.
         for (int x = -searchRadius; x <= searchRadius; x++) {
             for (int z = -searchRadius; z <= searchRadius; z++) {
+                if (!isLocalSculkReaction(player, world, loc)) {
+                    return;
+                }
                 int chunkX = (baseX + x) >> 4;
                 int chunkZ = (baseZ + z) >> 4;
                 if (!Bukkit.isOwnedByCurrentRegion(world, chunkX, chunkZ) || !world.isChunkLoaded(chunkX, chunkZ)) {
@@ -152,7 +194,10 @@ public class SculkListener implements Listener {
 
                     if (isSculkSensor(block)) {
                         sensorsFound++;
-                        DetectionResult detection = detectSculkSensor(block, player, loc, decibels);
+                        DetectionResult detection = detectSculkSensor(block, player, world, loc, decibels, config);
+                        if (!isLocalSculkReaction(player, world, loc)) {
+                            return;
+                        }
                         if (detection != null) {
                             approvedSensors.put(block, detection);
                         }
@@ -162,10 +207,10 @@ public class SculkListener implements Listener {
         }
 
         if (sensorsFound == 0) {
-            logSculkEvent(String.format("no sculk sensors found within %d blocks", searchRadius));
+            logSculkEvent(String.format("no sculk sensors found within %d blocks", searchRadius), config);
         }
         if (!approvedSensors.isEmpty()) {
-            triggerSculkSensors(world, player, loc, approvedSensors);
+            triggerSculkSensors(world, player, loc, approvedSensors, config);
         }
     }
 
@@ -180,8 +225,11 @@ public class SculkListener implements Listener {
     /**
      * Processes a single Sculk Sensor for potential activation.
      */
-    private DetectionResult detectSculkSensor(Block block, Player player, Location voiceLoc, double decibels) {
-        ConfigManager config = plugin.getConfigManager();
+    private DetectionResult detectSculkSensor(Block block, Player player, World world, Location voiceLoc,
+                                               double decibels, ConfigManager.ConfigSnapshot config) {
+        if (!isLocalSculkReaction(player, world, voiceLoc, block)) {
+            return null;
+        }
         Location sensorLoc = block.getLocation();
 
         double distance = sensorLoc.distance(voiceLoc);
@@ -194,22 +242,22 @@ public class SculkListener implements Listener {
         );
 
         if (!detection.isThresholdPassed()) {
-            logSculkRejection(block, detection, "below threshold");
+            logSculkRejection(block, detection, "below threshold", config);
             return null;
         }
 
         if (!detection.isWithinRange()) {
-            logSculkRejection(block, detection, "out of range");
+            logSculkRejection(block, detection, "out of range", config);
             return null;
         }
 
-        if (isOnCooldown(sensorLoc)) {
-            logSculkRejection(block, detection, "cooldown");
+        if (isOnCooldown(sensorLoc, config)) {
+            logSculkRejection(block, detection, "cooldown", config);
             return null;
         }
 
         if (!RandomProvider.passes(detection.getChance())) {
-            logSculkRejection(block, detection, "chance miss");
+            logSculkRejection(block, detection, "chance miss", config);
             return null;
         }
 
@@ -217,8 +265,11 @@ public class SculkListener implements Listener {
                 player, block, distance, detection.getChance(), decibels
         );
         plugin.getApi().callSculkActivationHooks(context);
+        if (!isLocalSculkReaction(player, world, voiceLoc, block)) {
+            return null;
+        }
         if (context.isCancelled()) {
-            logSculkRejection(block, detection, "hook cancellation");
+            logSculkRejection(block, detection, "hook cancellation", config);
             return null;
         }
 
@@ -228,11 +279,11 @@ public class SculkListener implements Listener {
                     context.getEffectiveDecibels(), volumeThresholdDb
             );
             if (!adjustedDetection.isThresholdPassed()) {
-                logSculkRejection(block, adjustedDetection, "adjusted below threshold");
+                logSculkRejection(block, adjustedDetection, "adjusted below threshold", config);
                 return null;
             }
             if (!adjustedDetection.isWithinRange()) {
-                logSculkRejection(block, adjustedDetection, "adjusted out of range");
+                logSculkRejection(block, adjustedDetection, "adjusted out of range", config);
                 return null;
             }
             return adjustedDetection;
@@ -252,14 +303,14 @@ public class SculkListener implements Listener {
     /**
      * Checks if a sensor is currently on cooldown.
      */
-    private boolean isOnCooldown(Location sensorLoc) {
+    private boolean isOnCooldown(Location sensorLoc, ConfigManager.ConfigSnapshot config) {
         Long lastTrigger = lastTriggerTime.get(sensorLoc);
         if (lastTrigger == null) {
             return false;
         }
 
         long currentTime = System.currentTimeMillis();
-        long cooldown = plugin.getConfigManager().getSculkCooldown();
+        long cooldown = config.getSculkCooldown();
         return (currentTime - lastTrigger) < cooldown;
     }
 
@@ -267,8 +318,9 @@ public class SculkListener implements Listener {
      * Triggers a single vanilla vibration for the sensors that passed detection.
      */
     private void triggerSculkSensors(World world, Player player, Location voiceLoc,
-                                     Map<Block, DetectionResult> approvedSensors) {
-        if (!Bukkit.isOwnedByCurrentRegion(player) || player.getWorld() != world) {
+                                     Map<Block, DetectionResult> approvedSensors,
+                                     ConfigManager.ConfigSnapshot config) {
+        if (!isLocalSculkReaction(player, world, voiceLoc)) {
             return;
         }
 
@@ -285,21 +337,31 @@ public class SculkListener implements Listener {
             }
         }
 
+        // Bukkit event listeners run synchronously here and may reenter plugin code. Stop if that
+        // changed the speaker's owner or position before touching sensor state again.
+        if (!isLocalSculkReaction(player, world, voiceLoc)) {
+            return;
+        }
+
         long now = System.currentTimeMillis();
         for (Map.Entry<Block, DetectionResult> entry : approvedSensors.entrySet()) {
             Block block = entry.getKey();
+            if (!isLocalSculkReaction(player, world, voiceLoc, block)) {
+                continue;
+            }
             DetectionResult detection = entry.getValue();
             lastTriggerTime.put(block.getLocation(), now);
-            spawnVibrationParticle(world, voiceLoc, block, detection.getDistance());
-            logSculkEvent("Sculk " + block.getType() + " passed voice detection | " + detection.getDebugInfo());
+            spawnVibrationParticle(world, voiceLoc, block, detection.getDistance(), config);
+            logSculkEvent("Sculk " + block.getType() + " passed voice detection | " + detection.getDebugInfo(),
+                    config);
         }
     }
 
     /**
      * Spawns the visible vibration travelling from the speaker to the sensor.
      */
-    private void spawnVibrationParticle(World world, Location origin, Block sensorBlock, double distance) {
-        ConfigManager config = plugin.getConfigManager();
+    private void spawnVibrationParticle(World world, Location origin, Block sensorBlock, double distance,
+                                        ConfigManager.ConfigSnapshot config) {
         if (!config.isSculkVibrationParticleEnabled()) {
             return;
         }
@@ -319,8 +381,9 @@ public class SculkListener implements Listener {
     /**
      * Logs why a sculk sensor did not activate when sculk debug logging is enabled.
      */
-    private void logSculkRejection(Block block, DetectionResult detection, String reason) {
-        if (!plugin.getConfigManager().isSculkLoggingEnabled()) {
+    private void logSculkRejection(Block block, DetectionResult detection, String reason,
+                                   ConfigManager.ConfigSnapshot config) {
+        if (!config.isSculkLoggingEnabled()) {
             return;
         }
 
@@ -335,8 +398,8 @@ public class SculkListener implements Listener {
     /**
      * Logs sculk-level debug messages that are not tied to one sensor block.
      */
-    private void logSculkEvent(String message) {
-        if (!plugin.getConfigManager().isSculkLoggingEnabled()) {
+    private void logSculkEvent(String message, ConfigManager.ConfigSnapshot config) {
+        if (!config.isSculkLoggingEnabled()) {
             return;
         }
 
@@ -348,7 +411,7 @@ public class SculkListener implements Listener {
      */
     private void cleanupOldTriggers() {
         long currentTime = System.currentTimeMillis();
-        long maxAge = plugin.getConfigManager().getSculkCooldown() * 10;
+        long maxAge = plugin.getConfigManager().snapshot().getSculkCooldown() * 10;
 
         lastTriggerTime.entrySet().removeIf(entry ->
                 (currentTime - entry.getValue()) > maxAge

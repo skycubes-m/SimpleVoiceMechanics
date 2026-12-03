@@ -8,6 +8,7 @@ import de.maxhenkel.voicechat.api.opus.OpusDecoder;
 import de.tecca.simplevoicemechanics.SimpleVoiceMechanics;
 import de.tecca.simplevoicemechanics.api.VoiceDetectionContext;
 import de.tecca.simplevoicemechanics.event.VoiceDetectedEvent;
+import de.tecca.simplevoicemechanics.manager.ConfigManager;
 import de.tecca.simplevoicemechanics.util.AudioUtils;
 import org.bukkit.Bukkit;
 import org.bukkit.Location;
@@ -93,7 +94,7 @@ public class VoiceHandler implements VoicechatPlugin {
 
         // Simple Voice Chat receives packets off the player's region thread.
         player.getScheduler().run(plugin, task -> {
-            if (!player.isOnline()) {
+            if (!Bukkit.isOwnedByCurrentRegion(player) || !player.isOnline() || !player.isValid()) {
                 return;
             }
 
@@ -101,16 +102,23 @@ public class VoiceHandler implements VoicechatPlugin {
                 return;
             }
 
-            Location playerLoc = player.getLocation();
+            ConfigManager.ConfigSnapshot config = plugin.getConfigManager().snapshot();
+            Location playerLoc = player.getLocation().clone();
             VoiceDetectionContext context = new VoiceDetectionContext(player, playerLoc, db, db);
             plugin.getApi().callDetectionHooks(context);
 
-            if (context.isCancelled()) {
+            if (context.isCancelled() || !Bukkit.isOwnedByCurrentRegion(player) ||
+                    !player.isOnline() || !player.isValid()) {
+                return;
+            }
+
+            Location eventLocation = player.getLocation().clone();
+            if (!Bukkit.isOwnedByCurrentRegion(eventLocation)) {
                 return;
             }
 
             // Debug logging
-            if (plugin.getConfigManager().isAudioLoggingEnabled()) {
+            if (config.isAudioLoggingEnabled()) {
                 plugin.getLogger().info(String.format(
                         "[Voice Debug] %s speaking at %.1f dB | %s",
                         player.getName(),
@@ -119,7 +127,9 @@ public class VoiceHandler implements VoicechatPlugin {
                 ));
             }
 
-            VoiceDetectedEvent voiceEvent = new VoiceDetectedEvent(player, playerLoc, context.getEffectiveDecibels());
+            VoiceDetectedEvent voiceEvent = new VoiceDetectedEvent(
+                    player, eventLocation, context.getEffectiveDecibels(), config
+            );
             Bukkit.getPluginManager().callEvent(voiceEvent);
         }, null);
     }
