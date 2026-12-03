@@ -20,6 +20,8 @@ import org.bukkit.potion.PotionEffectType;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Handles mob reactions to voice detection with category-based behavior.
@@ -61,6 +63,7 @@ public class MobListener implements Listener {
 
     // Hostile mobs investigating invisible players by last heard location
     private final Map<UUID, HostileInvestigation> hostileInvestigations = new ConcurrentHashMap<>();
+    private final AtomicLong hostileInvestigationOrder = new AtomicLong();
 
     public MobListener(SimpleVoiceMechanics plugin) {
         this.plugin = plugin;
@@ -537,23 +540,37 @@ public class MobListener implements Listener {
         if (!isLocalInvestigationPair(player, alertOrigin, mob, heardLocation)) {
             return false;
         }
+        UUID mobId = mob.getUniqueId();
+        long requestOrder = hostileInvestigationOrder.incrementAndGet();
         VoiceMobReactionContext context = callMobReactionHooks(
                 player, mob, MobReactionType.HOSTILE_INVESTIGATE, detection, decibels, heardLocation
         );
-        if (context == null || !isLocalInvestigationPair(player, alertOrigin, mob, heardLocation)) {
+        if (context == null || !isLocalInvestigationPair(player, alertOrigin, mob, heardLocation) ||
+                hasNewerHostileInvestigation(mobId, requestOrder)) {
             return false;
         }
 
         Location target = heardLocation.clone();
         clearInvestigationTarget(mob, player);
-        if (!isLocalInvestigationPair(player, alertOrigin, mob, heardLocation)) {
+        if (!isLocalInvestigationPair(player, alertOrigin, mob, heardLocation) ||
+                hasNewerHostileInvestigation(mobId, requestOrder)) {
             return false;
         }
-        UUID mobId = mob.getUniqueId();
-        if (!isLocalInvestigationPair(player, alertOrigin, mob, heardLocation)) {
+        HostileInvestigation investigation = new HostileInvestigation(
+                player, target, System.currentTimeMillis(), requestOrder
+        );
+        AtomicBoolean scheduleInvestigation = new AtomicBoolean();
+        HostileInvestigation published = hostileInvestigations.compute(mobId, (id, current) -> {
+            if (current != null && current.requestOrder > requestOrder) {
+                return current;
+            }
+            scheduleInvestigation.set(current == null);
+            return investigation;
+        });
+        if (published != investigation) {
             return false;
         }
-        if (hostileInvestigations.put(mobId, new HostileInvestigation(player, target, System.currentTimeMillis())) == null) {
+        if (scheduleInvestigation.get()) {
             var task = mob.getScheduler().runAtFixedRate(plugin, scheduled -> {
                 if (updateHostileInvestigation(mob, hostileInvestigations.get(mobId))) {
                     hostileInvestigations.remove(mobId);
@@ -561,21 +578,27 @@ public class MobListener implements Listener {
                 }
             }, () -> hostileInvestigations.remove(mobId), 20L, 20L);
             if (task == null) {
-                hostileInvestigations.remove(mobId);
+                hostileInvestigations.remove(mobId, investigation);
                 return false;
             }
             if (!isLocalInvestigationPair(player, alertOrigin, mob, heardLocation)) {
-                hostileInvestigations.remove(mobId);
-                task.cancel();
+                if (hostileInvestigations.remove(mobId, investigation)) {
+                    task.cancel();
+                }
                 return false;
             }
         }
-        if (!isLocalInvestigationPair(player, alertOrigin, mob, heardLocation)) {
-            hostileInvestigations.remove(mobId);
+        if (!isLocalInvestigationPair(player, alertOrigin, mob, heardLocation) ||
+                hasNewerHostileInvestigation(mobId, requestOrder)) {
             return false;
         }
         mob.getPathfinder().moveTo(target);
         return true;
+    }
+
+    private boolean hasNewerHostileInvestigation(UUID mobId, long requestOrder) {
+        HostileInvestigation current = hostileInvestigations.get(mobId);
+        return current != null && current.requestOrder > requestOrder;
     }
 
     /**
@@ -1007,12 +1030,14 @@ public class MobListener implements Listener {
         private final Player player;
         private final Location heardLocation;
         private final long startTime;
+        private final long requestOrder;
         private boolean targetedPlayer;
 
-        private HostileInvestigation(Player player, Location heardLocation, long startTime) {
+        private HostileInvestigation(Player player, Location heardLocation, long startTime, long requestOrder) {
             this.player = player;
             this.heardLocation = heardLocation;
             this.startTime = startTime;
+            this.requestOrder = requestOrder;
         }
 
     }

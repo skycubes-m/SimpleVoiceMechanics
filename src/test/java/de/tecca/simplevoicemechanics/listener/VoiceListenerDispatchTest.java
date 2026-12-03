@@ -50,6 +50,7 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 import java.util.logging.Logger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -195,6 +196,77 @@ class VoiceListenerDispatchTest {
         assertEquals(0, fixture.mobState(laterCandidate).pathMoveCalls);
     }
 
+    @Test
+    void nestedNewerVoiceWinsOverOuterInvestigationAndNextTickPath() {
+        ConfigManager.ConfigSnapshot config = VoiceListenerConfigSnapshots.createInvisibleGroupAlert();
+        ConfigManager.SnapshotReference currentConfig = new ConfigManager.SnapshotReference();
+        currentConfig.publish(config);
+        SimpleVoiceMechanics plugin = pluginWithConfig(currentConfig);
+        Zombie mob = fixture.createZombie(9.5, 1.0, 8.5, null);
+        fixture.setNearbyMobs(mob);
+        fixture.playerInvisible = true;
+        AtomicInteger olderSpeakerHooks = new AtomicInteger();
+        AtomicInteger newerSpeakerHooks = new AtomicInteger();
+        plugin.getApi().registerMobReactionHook(hookOwner(), HookPriority.NORMAL, context -> {
+            if (context.getReactionType() != MobReactionType.HOSTILE_INVESTIGATE) {
+                return;
+            }
+            if (context.getPlayer() == fixture.player) {
+                olderSpeakerHooks.incrementAndGet();
+                fixture.dispatchVoiceEvent(new VoiceDetectedEvent(
+                        fixture.newerPlayer, fixture.newerPlayerLocation(), -20.0, config));
+            } else if (context.getPlayer() == fixture.newerPlayer) {
+                newerSpeakerHooks.incrementAndGet();
+            }
+        });
+        registerListeners(plugin);
+
+        fixture.dispatchVoiceEvent(new VoiceDetectedEvent(
+                fixture.player, fixture.playerLocation(), -20.0, config));
+
+        FoliaRegionFixture.MobState state = fixture.mobState(mob);
+        assertEquals(1, olderSpeakerHooks.get());
+        assertEquals(1, newerSpeakerHooks.get());
+        assertEquals(1, state.scheduleCalls);
+        assertEquals(1, state.pathMoveTargets.size());
+        assertEquals(fixture.newerPlayerLocation(), state.pathMoveTargets.get(0));
+
+        fixture.runInvestigationTick(mob);
+
+        assertEquals(2, state.pathMoveTargets.size());
+        assertEquals(fixture.newerPlayerLocation(), state.pathMoveTargets.get(1));
+    }
+
+    @Test
+    void sequentialDistinctVoicesUpdateInvestigationAndNextTickToNewerSpeaker() {
+        ConfigManager.ConfigSnapshot config = VoiceListenerConfigSnapshots.createInvisibleGroupAlert();
+        ConfigManager.SnapshotReference currentConfig = new ConfigManager.SnapshotReference();
+        currentConfig.publish(config);
+        SimpleVoiceMechanics plugin = pluginWithConfig(currentConfig);
+        Zombie mob = fixture.createZombie(9.5, 1.0, 8.5, null);
+        fixture.setNearbyMobs(mob);
+        fixture.playerInvisible = true;
+        plugin.getApi().registerMobReactionHook(
+                hookOwner(), HookPriority.NORMAL, context -> { });
+        registerListeners(plugin);
+
+        fixture.dispatchVoiceEvent(new VoiceDetectedEvent(
+                fixture.player, fixture.playerLocation(), -20.0, config));
+        fixture.dispatchVoiceEvent(new VoiceDetectedEvent(
+                fixture.newerPlayer, fixture.newerPlayerLocation(), -20.0, config));
+
+        FoliaRegionFixture.MobState state = fixture.mobState(mob);
+        assertEquals(1, state.scheduleCalls);
+        assertEquals(2, state.pathMoveTargets.size());
+        assertEquals(fixture.playerLocation(), state.pathMoveTargets.get(0));
+        assertEquals(fixture.newerPlayerLocation(), state.pathMoveTargets.get(1));
+
+        fixture.runInvestigationTick(mob);
+
+        assertEquals(3, state.pathMoveTargets.size());
+        assertEquals(fixture.newerPlayerLocation(), state.pathMoveTargets.get(2));
+    }
+
     private static final class FoliaRegionFixture {
         private final GlobalRegionScheduler scheduler = proxy(
                 GlobalRegionScheduler.class, (proxy, method, args) -> defaultValue(method.getReturnType()));
@@ -204,6 +276,7 @@ class VoiceListenerDispatchTest {
         private final World world = proxy(World.class, this::invokeWorld);
         private final Chunk chunk = proxy(Chunk.class, this::invokeChunk);
         private final Player player = proxy(Player.class, this::invokePlayer);
+        private final Player newerPlayer = proxy(Player.class, this::invokeNewerPlayer);
         private final Wolf mob = proxy(Wolf.class, this::invokeMob);
         private final Map<BlockPosition, Block> blocks = new ConcurrentHashMap<>();
         private final Map<Mob, MobState> testMobs = new IdentityHashMap<>();
@@ -212,6 +285,9 @@ class VoiceListenerDispatchTest {
         private double playerX = 8.5;
         private double playerY = 1.0;
         private double playerZ = 8.5;
+        private double newerPlayerX = 13.5;
+        private double newerPlayerY = 1.0;
+        private double newerPlayerZ = 8.5;
         private boolean playerInvisible;
         private double mobX = 9.5;
         private double mobY = 1.0;
@@ -244,6 +320,9 @@ class VoiceListenerDispatchTest {
                 if (args.length == 1) {
                     Object subject = args[0];
                     if (subject instanceof Player) {
+                        if (subject == newerPlayer) {
+                            return isInCurrentRegion(newerPlayerX, newerPlayerZ);
+                        }
                         return isInCurrentRegion(playerX, playerZ);
                     }
                     if (subject instanceof Wolf) {
@@ -271,6 +350,14 @@ class VoiceListenerDispatchTest {
         private Object invokePluginManager(Object proxy, Method method, Object[] arguments) {
             if (method.getName().equals("registerEvents")) {
                 registeredListeners.add((Listener) arguments[0]);
+            } else if (method.getName().equals("callEvent") && arguments[0] instanceof VoiceDetectedEvent event) {
+                for (Listener listener : List.copyOf(registeredListeners)) {
+                    if (listener instanceof MobListener mobListener) {
+                        mobListener.onVoiceDetected(event);
+                    } else if (listener instanceof SculkListener sculkListener) {
+                        sculkListener.onVoiceDetected(event);
+                    }
+                }
             }
             return defaultValue(method.getReturnType());
         }
@@ -317,6 +404,20 @@ class VoiceListenerDispatchTest {
             };
         }
 
+        private Object invokeNewerPlayer(Object proxy, Method method, Object[] arguments) {
+            return switch (method.getName()) {
+                case "getWorld" -> world;
+                case "getLocation" -> newerPlayerLocation();
+                case "isOnline", "isValid" -> true;
+                case "isSneaking" -> false;
+                case "hasPotionEffect" -> playerInvisible && arguments[0] == PotionEffectType.INVISIBILITY;
+                case "getGameMode" -> GameMode.SURVIVAL;
+                case "getName" -> "newer-speaker";
+                case "getUniqueId" -> UUID.fromString("00000000-0000-0000-0000-000000000003");
+                default -> defaultValue(method.getReturnType());
+            };
+        }
+
         private Object invokeMob(Object proxy, Method method, Object[] arguments) {
             return switch (method.getName()) {
                 case "getWorld" -> world;
@@ -342,6 +443,7 @@ class VoiceListenerDispatchTest {
             };
         }
 
+        @SuppressWarnings("unchecked")
         private Zombie createZombie(double x, double y, double z, LivingEntity target) {
             MobState state = new MobState(
                     EntityType.ZOMBIE,
@@ -351,6 +453,9 @@ class VoiceListenerDispatchTest {
             state.pathfinder = proxy(Pathfinder.class, (pathfinder, method, arguments) -> {
                 if (method.getName().startsWith("moveTo")) {
                     state.pathMoveCalls++;
+                    if (arguments[0] instanceof Location targetLocation) {
+                        state.pathMoveTargets.add(targetLocation.clone());
+                    }
                     return true;
                 }
                 return defaultValue(method.getReturnType());
@@ -358,8 +463,10 @@ class VoiceListenerDispatchTest {
             state.scheduler = proxy(EntityScheduler.class, (schedulerProxy, method, arguments) -> {
                 if (method.getName().equals("runAtFixedRate")) {
                     state.scheduleCalls++;
-                    return proxy(ScheduledTask.class,
+                    state.repeatingTask = (Consumer<ScheduledTask>) arguments[1];
+                    state.scheduledTask = proxy(ScheduledTask.class,
                             (task, taskMethod, taskArguments) -> defaultValue(taskMethod.getReturnType()));
+                    return state.scheduledTask;
                 }
                 return defaultValue(method.getReturnType());
             });
@@ -412,6 +519,10 @@ class VoiceListenerDispatchTest {
             return location(playerX, playerY, playerZ);
         }
 
+        private Location newerPlayerLocation() {
+            return location(newerPlayerX, newerPlayerY, newerPlayerZ);
+        }
+
         private Location location(double x, double y, double z) {
             return new Location(world, x, y, z);
         }
@@ -437,15 +548,30 @@ class VoiceListenerDispatchTest {
             return state;
         }
 
+        private void runInvestigationTick(Mob mob) {
+            MobState state = mobState(mob);
+            if (state.repeatingTask == null) {
+                throw new AssertionError("No investigation scheduler callback was registered");
+            }
+            state.repeatingTask.accept(state.scheduledTask);
+        }
+
         private void setNearbyMobs(Mob... mobs) {
             chunkEntities.clear();
             chunkEntities.addAll(List.of(mobs));
+        }
+
+        private void dispatchVoiceEvent(VoiceDetectedEvent event) {
+            Bukkit.getPluginManager().callEvent(event);
         }
 
         private void reset() {
             playerX = 8.5;
             playerY = 1.0;
             playerZ = 8.5;
+            newerPlayerX = 13.5;
+            newerPlayerY = 1.0;
+            newerPlayerZ = 8.5;
             playerInvisible = false;
             mobX = 9.5;
             mobY = 1.0;
@@ -476,6 +602,9 @@ class VoiceListenerDispatchTest {
             private int targetSetCalls;
             private int scheduleCalls;
             private int pathMoveCalls;
+            private final List<Location> pathMoveTargets = new ArrayList<>();
+            private Consumer<ScheduledTask> repeatingTask;
+            private ScheduledTask scheduledTask;
 
             private MobState(EntityType type, UUID id, double x, double y, double z, LivingEntity target) {
                 this.type = type;
