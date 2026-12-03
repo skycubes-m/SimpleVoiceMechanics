@@ -247,6 +247,16 @@ public class MobListener implements Listener {
     }
 
     /**
+     * Keeps a group investigation tied to both its original alerting mob and the candidate being
+     * investigated. Check the origin first so a stale alert stops before candidate state is read.
+     */
+    private boolean isLocalInvestigationPair(Player player, Mob alertOrigin, Mob candidate,
+                                             Location expectedPlayerLocation) {
+        return isLocalReactionPair(player, alertOrigin, expectedPlayerLocation) &&
+                (alertOrigin == candidate || isLocalReactionPair(player, candidate, expectedPlayerLocation));
+    }
+
+    /**
      * Checks if the player is currently invisible.
      */
     private boolean isInvisible(Player player) {
@@ -471,7 +481,7 @@ public class MobListener implements Listener {
     private void processInvisibleHostileMob(Mob mob, Player player, Location heardLocation,
                                             DetectionResult detection, double decibels,
                                             ConfigManager.ConfigSnapshot config) {
-        if (!startHostileInvestigation(mob, player, heardLocation, detection, decibels, config)) {
+        if (!startHostileInvestigation(mob, mob, player, heardLocation, detection, decibels, config)) {
             return;
         }
 
@@ -521,22 +531,28 @@ public class MobListener implements Listener {
     /**
      * Starts last-heard-location investigation if integration hooks allow it.
      */
-    private boolean startHostileInvestigation(Mob mob, Player player, Location heardLocation,
+    private boolean startHostileInvestigation(Mob mob, Mob alertOrigin, Player player, Location heardLocation,
                                              DetectionResult detection, double decibels,
                                              ConfigManager.ConfigSnapshot config) {
+        if (!isLocalInvestigationPair(player, alertOrigin, mob, heardLocation)) {
+            return false;
+        }
         VoiceMobReactionContext context = callMobReactionHooks(
                 player, mob, MobReactionType.HOSTILE_INVESTIGATE, detection, decibels, heardLocation
         );
-        if (context == null || !isLocalReactionPair(player, mob, heardLocation)) {
+        if (context == null || !isLocalInvestigationPair(player, alertOrigin, mob, heardLocation)) {
             return false;
         }
 
         Location target = heardLocation.clone();
         clearInvestigationTarget(mob, player);
-        if (!isLocalReactionPair(player, mob, heardLocation)) {
+        if (!isLocalInvestigationPair(player, alertOrigin, mob, heardLocation)) {
             return false;
         }
         UUID mobId = mob.getUniqueId();
+        if (!isLocalInvestigationPair(player, alertOrigin, mob, heardLocation)) {
+            return false;
+        }
         if (hostileInvestigations.put(mobId, new HostileInvestigation(player, target, System.currentTimeMillis())) == null) {
             var task = mob.getScheduler().runAtFixedRate(plugin, scheduled -> {
                 if (updateHostileInvestigation(mob, hostileInvestigations.get(mobId))) {
@@ -548,8 +564,13 @@ public class MobListener implements Listener {
                 hostileInvestigations.remove(mobId);
                 return false;
             }
+            if (!isLocalInvestigationPair(player, alertOrigin, mob, heardLocation)) {
+                hostileInvestigations.remove(mobId);
+                task.cancel();
+                return false;
+            }
         }
-        if (!isLocalReactionPair(player, mob, heardLocation)) {
+        if (!isLocalInvestigationPair(player, alertOrigin, mob, heardLocation)) {
             hostileInvestigations.remove(mobId);
             return false;
         }
@@ -588,7 +609,13 @@ public class MobListener implements Listener {
                 continue;
             }
 
-            if (startHostileInvestigation(nearbyMob, player, heardLocation, detection, decibels, config)) {
+            boolean started = startHostileInvestigation(
+                    nearbyMob, alertingMob, player, heardLocation, detection, decibels, config
+            );
+            if (!isLocalReactionPair(player, alertingMob, heardLocation)) {
+                break;
+            }
+            if (started) {
                 alerted++;
             }
         }
